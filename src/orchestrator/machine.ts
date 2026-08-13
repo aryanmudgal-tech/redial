@@ -333,6 +333,48 @@ export class CallMachine {
 
   // ---------- replay (+ repair on divergence) ----------
 
+  /**
+   * Score one arrived transcript against the node we expected at that hop.
+   * Returns the verdict so the caller can stop the burst / trigger repair.
+   */
+  private async checkHop(expectId: string, ev: TranscriptEvent) {
+    await this.event("transcript", { text: ev.text, expect: expectId });
+    const expected = await nodes().findOne({ _id: expectId });
+    let tw = await tripwire(expectId, this.tree, expected?.promptText ?? "", ev.text);
+    if (panic.forceDiverge) {
+      panic.forceDiverge = false;
+      tw = { ...tw, score: Math.min(tw.score, 0.31), verdict: "diverged" };
+      await this.event("panic_forced_divergence", { disclosed: true });
+    }
+    await this.event("tripwire", {
+      node: expectId,
+      score: Math.round(tw.score * 100) / 100,
+      method: tw.method,
+      verdict: tw.verdict,
+      scoreDetails: tw.scoreDetails ?? null,
+    });
+    await nodes().updateOne(
+      { _id: expectId },
+      {
+        $set: {
+          lastCheck: {
+            at: new Date(),
+            score: tw.score,
+            method: tw.method,
+            verdict: tw.verdict,
+            scoreDetails: tw.scoreDetails,
+          },
+        },
+      },
+    );
+    if (tw.verdict === "reworded") {
+      // same menu, new words: keep path, refresh memory, confidence holds
+      await nodes().updateOne({ _id: expectId }, { $set: { promptText: ev.text } });
+      await this.event("reworded_update", { node: expectId, score: tw.score });
+    }
+    return tw;
+  }
+
   async runReplay(): Promise<RunResult> {
     // THE one read (design: "one Atlas read at greeting")
     const path = await paths().findOne({ tree: this.tree, goal: this.goal });
@@ -342,76 +384,66 @@ export class CallMachine {
     await this.driver.dial();
     await this.event("dial", { tree: this.tree, mode: "replay" });
 
-    const verifiedNodeIds: string[] = [];
-    // hop -1 = the root greeting itself; hops 0..n-1 = after each action
-    let expectId = nodeId(this.tree, "root");
-    for (let hop = -1; hop < path.actions.length; hop++) {
-      const ev = await this.nextTranscript();
-      if (!ev) return this.finish("timeout", null);
-      await this.markGreeting();
-      await this.event("transcript", { text: ev.text, expect: expectId });
+    // The greeting is the only hop that gates the burst: it confirms the call
+    // answered AND that we're on the tree we remember. Everything after fires
+    // on pacing; tripwires verify from transcripts as they trail in (a real
+    // IVR accepts DTMF mid-prompt — replay does not politely listen).
+    const rootId = nodeId(this.tree, "root");
+    const greeting = await this.nextTranscript();
+    if (!greeting) return this.finish("timeout", null);
+    await this.markGreeting();
+    const rootTw = await this.checkHop(rootId, greeting);
+    if (rootTw.verdict === "diverged") {
+      return this.repairFrom(rootId, greeting, []);
+    }
+    const verifiedNodeIds: string[] = [rootId];
 
-      const expected = await nodes().findOne({ _id: expectId });
-      const remembered = expected?.promptText ?? "";
-      let tw = await tripwire(expectId, this.tree, remembered, ev.text);
-      if (panic.forceDiverge) {
-        panic.forceDiverge = false;
-        tw = { ...tw, score: Math.min(tw.score, 0.31), verdict: "diverged" };
-        await this.event("panic_forced_divergence", { disclosed: true });
-      }
-      await this.event("tripwire", {
-        node: expectId,
-        score: Math.round(tw.score * 100) / 100,
-        method: tw.method,
-        verdict: tw.verdict,
-        scoreDetails: tw.scoreDetails ?? null,
-      });
-      await nodes().updateOne(
-        { _id: expectId },
-        {
-          $set: {
-            lastCheck: {
-              at: new Date(),
-              score: tw.score,
-              method: tw.method,
-              verdict: tw.verdict,
-              scoreDetails: tw.scoreDetails,
-            },
-          },
-        },
-      );
+    let fired = 0; // actions sent
+    let checked = 0; // hops verified (transcript k pairs with action k)
 
+    // Verify one arrived transcript against hop `checked`. Returns a RunResult
+    // when the call is over (human reached / repair path taken), else null.
+    const verifyNext = async (ev: TranscriptEvent): Promise<RunResult | null> => {
+      const expectId = path.actions[checked].expectNode;
+      const tw = await this.checkHop(expectId, ev);
       if (tw.verdict === "diverged") {
-        // ---------- repair ----------
-        const keptPrefix = path.actions.slice(0, hop + 1); // presses that got us here still stand
-        return this.repairFrom(expectId, ev, keptPrefix);
-      }
-      if (tw.verdict === "reworded") {
-        // same menu, new words: keep path, refresh memory, confidence holds
-        await nodes().updateOne({ _id: expectId }, { $set: { promptText: ev.text } });
-        await this.event("reworded_update", { node: expectId, score: tw.score });
+        return this.repairFrom(expectId, ev, path.actions.slice(0, checked + 1));
       }
       verifiedNodeIds.push(expectId);
-
-      const term = this.terminalOf(ev);
-      if (term === "human") {
+      checked++;
+      if (this.terminalOf(ev) === "human" && checked === path.actions.length) {
         const humanAt = new Date();
         await this.event("human", { text: ev.text });
         await this.bumpVerified(verifiedNodeIds, path);
         return this.finish("human", humanAt);
       }
-      if (hop + 1 < path.actions.length) {
-        const action = path.actions[hop + 1];
-        await new Promise((r) => setTimeout(r, BURST_GAP_MS));
-        await this.event(action.type, { value: action.value, burst: true });
-        await this.driver.sendAction(action as MenuAction);
-        expectId = action.expectNode;
-      } else if (!term) {
-        // actions exhausted but no human greeting where one was expected
-        return this.repairFrom(expectId, ev, path.actions.slice());
-      } else {
-        return this.finish(term ?? "done", null);
+      return null;
+    };
+
+    while (fired < path.actions.length) {
+      const action = path.actions[fired];
+      await new Promise((r) => setTimeout(r, BURST_GAP_MS));
+      await this.event(action.type, { value: action.value, burst: true });
+      await this.driver.sendAction(action as MenuAction);
+      fired++;
+      // Drain any transcripts that already arrived (non-blocking): verify them.
+      while (this.queue.length && checked < fired) {
+        const done = await verifyNext(this.queue.shift()!);
+        if (done) return done;
       }
+    }
+    // Burst done. Await the remaining transcripts up to the terminal.
+    while (checked < path.actions.length) {
+      const ev = await this.nextTranscript();
+      if (!ev) return this.finish("timeout", null);
+      const done = await verifyNext(ev);
+      if (done) return done;
+    }
+    // All hops verified but no human greeting where one was expected —
+    // the terminal moved; treat as divergence at the tail and explore onward.
+    const lastEv = await this.nextTranscript();
+    if (lastEv) {
+      return this.repairFrom(path.actions[path.actions.length - 1].expectNode, lastEv, path.actions.slice());
     }
     return this.finish("done", null);
   }

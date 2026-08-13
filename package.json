@@ -13,6 +13,7 @@
     "smoke:gym": "tsx scripts/smoke-gym.ts",
     "smoke:e2e": "tsx scripts/smoke-e2e.ts",
     "smoke:call": "tsx scripts/smoke-call.ts",
+    "smoke:scribe": "tsx scripts/smoke-scribe.ts",
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {

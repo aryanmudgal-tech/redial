@@ -44,6 +44,8 @@ export function mulaw8kToPcm16k(mulaw: Buffer): Buffer {
 
 export interface ScribeSession extends EventEmitter {
   sendAudio(mulaw8k: Buffer): void;
+  /** feed PCM16LE 16kHz mono directly (tests / non-Twilio sources) */
+  sendPcm16k(pcm: Buffer): void;
   close(): void;
 }
 
@@ -58,6 +60,7 @@ export function openScribeSession(): ScribeSession {
     // No key: degrade to silence; explore will time out with a clear ledger event.
     console.warn("[scribe] ELEVENLABS_API_KEY missing — STT disabled");
     em.sendAudio = () => {};
+    em.sendPcm16k = () => {};
     em.close = () => {};
     return em;
   }
@@ -86,8 +89,7 @@ export function openScribeSession(): ScribeSession {
   ws.on("error", (err) => em.emit("error", err));
   ws.on("close", () => em.emit("closed"));
 
-  em.sendAudio = (mulaw8k: Buffer) => {
-    const pcm = mulaw8kToPcm16k(mulaw8k);
+  em.sendPcm16k = (pcm: Buffer) => {
     if (open && ws.readyState === WebSocket.OPEN) {
       ws.send(JSON.stringify({ audio_chunk: pcm.toString("base64") }));
     } else {
@@ -95,6 +97,7 @@ export function openScribeSession(): ScribeSession {
       if (backlog.length > 400) backlog.shift(); // ~8s cap
     }
   };
+  em.sendAudio = (mulaw8k: Buffer) => em.sendPcm16k(mulaw8kToPcm16k(mulaw8k));
   em.close = () => {
     try {
       ws.close();
