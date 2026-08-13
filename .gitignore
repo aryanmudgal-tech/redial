@@ -6,3 +6,6 @@ node_modules/
 dist/
 .DS_Store
 .local-mongo/
+
+# but DO track the template
+!.env.example
