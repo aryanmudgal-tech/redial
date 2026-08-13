@@ -41,7 +41,7 @@ async function main() {
           definition: {
             fields: [
               // autoEmbed: server-side Voyage embeddings on insert AND on query
-              { type: "text", path: "promptText", model: "voyage-4-lite" },
+              { type: "autoEmbed", modality: "text", path: "promptText", model: "voyage-4-lite" },
               { type: "filter", path: "tree" },
               { type: "filter", path: "_id" },
             ],
