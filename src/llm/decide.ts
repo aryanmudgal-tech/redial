@@ -59,7 +59,9 @@ export async function decide(goal: string, transcript: string): Promise<Decision
           `You are navigating a phone IVR menu. Goal: reach "${goal}".\n` +
           `The menu just said:\n"""${transcript}"""\n` +
           `List EVERY option the menu announced (a menu announces all its children — capture them all, ` +
-          `including 'say X' speech options as actionType=utterance), then pick the one that gets closest to the goal. ` +
+          `including 'say X' speech options as actionType=utterance). Navigation options like ` +
+          `"press 0 for the main menu" COUNT as options and must be listed too. ` +
+          `Then pick the option that gets closest to the goal. ` +
           `If NO option leads toward the goal but one returns to the main menu, choose that navigation option. ` +
           `Only answer chosenIndex=-1 when there is no goal-ward option AND no way back.`,
       },
@@ -88,6 +90,13 @@ export async function decide(goal: string, transcript: string): Promise<Decision
       leadsTo: null,
     }))
     .filter((o) => o.action.value);
+  // Safety net: if the model listed nothing but the transcript plainly contains
+  // pressable options, fall back to the deterministic parser (still one LLM call
+  // in the ledger — the call was made; the decision credit goes to the parser).
+  if (!options.length) {
+    const parsed = mockDecide(goal, transcript);
+    if (parsed.options.length) return parsed;
+  }
   const chosenIndex =
     Number.isInteger(input.chosenIndex) && input.chosenIndex >= -1 && input.chosenIndex < options.length
       ? input.chosenIndex

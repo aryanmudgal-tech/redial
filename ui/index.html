@@ -1,0 +1,394 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Redial — muscle memory for phone menus</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+  :root {
+    --bg: #0b0e14; --panel: #121826; --panel2: #0f141f; --line: #1f2a3d;
+    --text: #e8edf6; --dim: #8494ad;
+    --cyan: #4cc9f0; --green: #2dd4a7; --amber: #f4a261; --red: #e63946;
+    --stale: #4a5568;
+  }
+  * { box-sizing: border-box; margin: 0; }
+  body {
+    background: var(--bg); color: var(--text);
+    font-family: "SF Pro Display", "Segoe UI", system-ui, sans-serif;
+    height: 100vh; display: flex; flex-direction: column; overflow: hidden;
+  }
+  header {
+    display: flex; align-items: center; gap: 16px; padding: 10px 20px;
+    border-bottom: 1px solid var(--line); background: var(--panel2);
+  }
+  header h1 { font-size: 26px; letter-spacing: 3px; font-weight: 800; }
+  header h1 span { color: var(--cyan); }
+  .tag { font-size: 13px; color: var(--dim); }
+  .badge {
+    padding: 4px 12px; border-radius: 20px; font-size: 14px; font-weight: 700;
+    border: 1px solid var(--line); background: var(--panel);
+  }
+  #simBadge { color: var(--amber); border-color: var(--amber); display: none; }
+  #poolBadge { color: var(--cyan); }
+  #modeBadge { text-transform: uppercase; letter-spacing: 2px; }
+  #modeBadge.explore { color: var(--amber); border-color: var(--amber); }
+  #modeBadge.replay { color: var(--green); border-color: var(--green); }
+  #modeBadge.repair { color: var(--red); border-color: var(--red); }
+  .spacer { flex: 1; }
+  button {
+    background: var(--panel); color: var(--text); border: 1px solid var(--line);
+    padding: 10px 18px; border-radius: 10px; font-size: 15px; font-weight: 700;
+    cursor: pointer; letter-spacing: 1px;
+  }
+  button:hover { border-color: var(--cyan); }
+  #shuffleBtn { background: #2a1620; border-color: var(--red); color: var(--red); font-size: 17px; }
+  #shuffleBtn:hover { background: var(--red); color: #fff; }
+  main { flex: 1; display: grid; grid-template-columns: 300px 1fr 340px; min-height: 0; }
+  section { padding: 16px; min-height: 0; }
+
+  /* keypad */
+  #keypadWrap { border-right: 1px solid var(--line); display: flex; flex-direction: column; gap: 14px; }
+  #keypad { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; }
+  .key {
+    aspect-ratio: 1; display: flex; align-items: center; justify-content: center;
+    font-size: 44px; font-weight: 700; border-radius: 14px;
+    background: var(--panel); border: 1px solid var(--line); color: var(--dim);
+    transition: all .08s;
+  }
+  .key.flash { background: var(--cyan); color: #06222e; border-color: var(--cyan);
+    box-shadow: 0 0 34px var(--cyan); transform: scale(1.07); }
+  #sayChip {
+    text-align: center; padding: 12px; border-radius: 12px; font-size: 20px; font-weight: 700;
+    background: var(--panel); border: 1px dashed var(--line); color: var(--dim); min-height: 52px;
+  }
+  #sayChip.flash { border-color: var(--amber); color: var(--amber); box-shadow: 0 0 24px rgba(244,162,97,.4); }
+
+  /* tree */
+  #treeWrap { overflow: auto; position: relative; }
+  #treeTitle { font-size: 13px; color: var(--dim); letter-spacing: 2px; margin-bottom: 14px; }
+  .tnodeBox { display: flex; flex-direction: column; align-items: center; }
+  .children { display: flex; gap: 18px; margin-top: 26px; position: relative; }
+  .children::before { content: ""; position: absolute; top: -13px; left: 10%; right: 10%; height: 1px; background: var(--line); }
+  .tnode {
+    min-width: 120px; max-width: 190px; padding: 10px 12px; border-radius: 12px;
+    background: var(--panel); border: 2px solid var(--line); cursor: pointer;
+    text-align: center; position: relative; transition: all .25s;
+  }
+  .tnode .digit {
+    position: absolute; top: -12px; left: 50%; transform: translateX(-50%);
+    background: var(--bg); border: 1px solid var(--cyan); color: var(--cyan);
+    border-radius: 14px; padding: 1px 10px; font-size: 13px; font-weight: 800;
+  }
+  .tnode .digit.utter { border-color: var(--amber); color: var(--amber); }
+  .tnode .lbl { font-size: 15px; font-weight: 700; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .tnode .conf { font-size: 12px; color: var(--dim); margin-top: 3px; }
+  .tnode.human { border-color: var(--green); box-shadow: 0 0 20px rgba(45,212,167,.25); }
+  .tnode.stale { border-color: var(--stale); opacity: .38; filter: grayscale(.9); }
+  .tnode.fresh { animation: pop .5s; }
+  .tnode.checking { border-color: var(--cyan); }
+  .tnode.diverged { border-color: var(--red); box-shadow: 0 0 26px rgba(230,57,70,.5); }
+  @keyframes pop { 0% { transform: scale(.6); opacity: 0; } 100% { transform: scale(1); opacity: 1; } }
+  .scoreChip {
+    position: absolute; right: -10px; top: -12px; font-size: 12px; font-weight: 800;
+    border-radius: 10px; padding: 1px 8px; background: var(--bg);
+  }
+  .scoreChip.verified { color: var(--green); border: 1px solid var(--green); }
+  .scoreChip.reworded { color: var(--amber); border: 1px solid var(--amber); }
+  .scoreChip.diverged { color: var(--red); border: 1px solid var(--red); }
+
+  /* right rail */
+  #rail { border-left: 1px solid var(--line); display: flex; flex-direction: column; gap: 16px; overflow: auto; }
+  .stat { background: var(--panel); border: 1px solid var(--line); border-radius: 14px; padding: 14px 18px; }
+  .stat .cap { font-size: 12px; color: var(--dim); letter-spacing: 2px; text-transform: uppercase; }
+  #llmCount { font-size: 78px; font-weight: 800; line-height: 1.05; font-variant-numeric: tabular-nums; }
+  #llmCount.zero { color: var(--green); text-shadow: 0 0 30px rgba(45,212,167,.45); }
+  #llmCount.hot { color: var(--amber); }
+  #watch { font-size: 56px; font-weight: 700; font-family: ui-monospace, "SF Mono", Menlo, monospace; }
+  #watch.done { color: var(--green); }
+  #goalLine { font-size: 15px; color: var(--dim); }
+  #log { flex: 1; font: 12.5px/1.55 ui-monospace, Menlo, monospace; color: var(--dim);
+    overflow: auto; background: var(--panel2); border-radius: 12px; padding: 10px; border: 1px solid var(--line); }
+  #log .hl { color: var(--cyan); } #log .bad { color: var(--red); } #log .good { color: var(--green); }
+
+  /* ribbon + provenance + toast */
+  #ribbon {
+    border-top: 1px solid var(--line); background: var(--panel2); padding: 12px 20px;
+    font-size: 19px; min-height: 50px; color: var(--text); white-space: nowrap;
+    overflow: hidden; text-overflow: ellipsis;
+  }
+  #ribbon b { color: var(--cyan); font-weight: 700; }
+  #card {
+    position: fixed; display: none; z-index: 30; width: 320px; background: var(--panel);
+    border: 1px solid var(--cyan); border-radius: 14px; padding: 16px; font-size: 14px;
+    box-shadow: 0 12px 50px rgba(0,0,0,.6);
+  }
+  #card h3 { font-size: 15px; color: var(--cyan); margin-bottom: 8px; }
+  #card .row { display: flex; justify-content: space-between; padding: 3px 0; color: var(--dim); }
+  #card .row b { color: var(--text); font-weight: 600; }
+  #toast {
+    position: fixed; bottom: 90px; left: 50%; transform: translateX(-50%); z-index: 40;
+    background: var(--panel); border: 1px solid var(--amber); color: var(--amber);
+    padding: 12px 26px; border-radius: 12px; font-size: 16px; font-weight: 700; display: none;
+  }
+</style>
+</head>
+<body>
+<header>
+  <h1>RE<span>DIAL</span></h1>
+  <span class="tag">muscle memory for phone menus · the graph is the policy</span>
+  <span id="simBadge" class="badge">SIMULATED LEG</span>
+  <span id="poolBadge" class="badge">IVR Gym · pool —</span>
+  <span id="modeBadge" class="badge">idle</span>
+  <div class="spacer"></div>
+  <button id="callBtn">CALL (auto)</button>
+  <button id="agentBBtn">AGENT B</button>
+  <button id="shuffleBtn">⚡ SHUFFLE</button>
+</header>
+<main>
+  <section id="keypadWrap">
+    <div id="keypad"></div>
+    <div id="sayChip">say “…”</div>
+    <div class="tag" style="text-align:center">IVR Gym: synthetic phone trees,<br>so you can watch one change on command.</div>
+  </section>
+  <section id="treeWrap">
+    <div id="treeTitle">TREE MEMORY — <span id="treeNum"></span> (shared graph, keyed by phone number)</div>
+    <div id="tree"></div>
+  </section>
+  <section id="rail">
+    <div class="stat"><div class="cap">LLM calls this call</div><div id="llmCount">0</div></div>
+    <div class="stat"><div class="cap">Greeting → human</div><div id="watch">00:00.0</div></div>
+    <div class="stat"><div class="cap">Goal</div><div id="goalLine">pharmacist</div></div>
+    <div id="log"></div>
+  </section>
+</main>
+<div id="ribbon">…</div>
+<div id="card"></div>
+<div id="toast"></div>
+<script>
+const $ = (id) => document.getElementById(id);
+const state = {
+  nodes: new Map(), // _id -> doc
+  call: null,       // latest call doc
+  tree: null,
+  provenance: new Map(), // nodeId -> last tripwire data
+  watchTimer: null, watchStart: null, watchStop: null,
+};
+
+// keypad
+const KEYS = ["1","2","3","4","5","6","7","8","9","*","0","#"];
+for (const k of KEYS) {
+  const d = document.createElement("div");
+  d.className = "key"; d.id = "key" + k; d.textContent = k;
+  $("keypad").appendChild(d);
+}
+function flashKey(v) {
+  for (const ch of String(v)) {
+    const el = $("key" + ch);
+    if (el) { el.classList.add("flash"); setTimeout(() => el.classList.remove("flash"), 420); }
+  }
+}
+function flashSay(word) {
+  const c = $("sayChip");
+  c.textContent = 'say “' + word + '”';
+  c.classList.add("flash"); setTimeout(() => c.classList.remove("flash"), 900);
+}
+
+// stopwatch — starts at GREETING, not dial (design §7)
+function startWatch() {
+  state.watchStart = performance.now(); state.watchStop = null;
+  $("watch").classList.remove("done");
+  clearInterval(state.watchTimer);
+  state.watchTimer = setInterval(renderWatch, 100);
+}
+function stopWatch() {
+  state.watchStop = performance.now();
+  clearInterval(state.watchTimer);
+  renderWatch(); $("watch").classList.add("done");
+}
+function renderWatch() {
+  if (!state.watchStart) return;
+  const ms = (state.watchStop ?? performance.now()) - state.watchStart;
+  const s = ms / 1000;
+  $("watch").textContent =
+    String(Math.floor(s / 60)).padStart(2, "0") + ":" +
+    (s % 60).toFixed(1).padStart(4, "0");
+}
+
+// counter
+function setCounter(n, mode) {
+  const el = $("llmCount");
+  el.textContent = n;
+  el.className = n === 0 && (mode === "replay") ? "zero" : n > 0 ? "hot" : "";
+}
+
+// tree render (org chart, NO map styling — design §7)
+function keyOf(id) { return id.split(":")[1]; }
+function renderTree() {
+  const byId = state.nodes;
+  const container = $("tree"); container.innerHTML = "";
+  let rootId = null;
+  for (const id of byId.keys()) if (keyOf(id) === "root") rootId = id;
+  if (!rootId) { container.innerHTML = '<div class="tag">no memory yet — first call explores</div>'; return; }
+  container.appendChild(renderNode(rootId, null, new Set()));
+}
+function renderNode(id, viaAction, seen) {
+  const doc = state.nodes.get(id);
+  const box = document.createElement("div"); box.className = "tnodeBox";
+  const n = document.createElement("div");
+  n.className = "tnode fresh"; n.id = "tn-" + CSS.escape(id);
+  const conf = doc?.confidence ?? 0;
+  if (conf < 0.5) n.classList.add("stale");
+  if (doc?.outcome === "human") n.classList.add("human");
+  const label = doc?.outcome === "human" ? "HUMAN" :
+    keyOf(id) === "root" ? "greeting" : (viaAction?.label || keyOf(id));
+  n.innerHTML =
+    (viaAction ? '<span class="digit' + (viaAction.action.type === "utterance" ? " utter" : "") + '">' +
+      (viaAction.action.type === "utterance" ? "say " + viaAction.action.value : viaAction.action.value) + "</span>" : "") +
+    '<div class="lbl">' + label + '</div>' +
+    '<div class="conf">conf ' + conf.toFixed(2) + "</div>";
+  n.onclick = (e) => showCard(e, id);
+  box.appendChild(n);
+  const kids = (doc?.options ?? []).filter((o) => o.leadsTo && state.nodes.has(o.leadsTo) && !seen.has(o.leadsTo));
+  if (kids.length) {
+    const row = document.createElement("div"); row.className = "children";
+    for (const o of kids) { seen.add(o.leadsTo); row.appendChild(renderNode(o.leadsTo, o, seen)); }
+    box.appendChild(row);
+  }
+  return box;
+}
+function markNode(id, cls, chipText, chipCls) {
+  const el = document.getElementById("tn-" + CSS.escape(id));
+  if (!el) return;
+  el.classList.add(cls);
+  if (chipText) {
+    const chip = document.createElement("span");
+    chip.className = "scoreChip " + chipCls; chip.textContent = chipText;
+    el.appendChild(chip);
+    setTimeout(() => chip.remove(), 6000);
+  }
+  setTimeout(() => el.classList.remove(cls), 1600);
+}
+
+// provenance card (design §7: cards, not raw JSON)
+function showCard(e, id) {
+  const doc = state.nodes.get(id); if (!doc) return;
+  const p = state.provenance.get(id);
+  const fmt = (d) => d ? new Date(d).toLocaleTimeString() : "—";
+  $("card").innerHTML =
+    "<h3>" + id + "</h3>" +
+    '<div class="row">learned<b>' + fmt(doc.learnedAt) + "</b></div>" +
+    '<div class="row">last verified<b>' + fmt(doc.lastVerified) + "</b></div>" +
+    '<div class="row">via call<b>' + (doc.viaCall ?? "—") + "</b></div>" +
+    '<div class="row">confidence<b>' + (doc.confidence ?? 0).toFixed(2) + "</b></div>" +
+    (p ? '<div class="row">last check<b>' + p.verdict + " · " + p.score + " (" + p.method + ")</b></div>" : "") +
+    (doc.outcome ? '<div class="row">outcome<b>' + doc.outcome + "</b></div>" : "");
+  const c = $("card");
+  c.style.display = "block";
+  c.style.left = Math.min(e.clientX + 14, innerWidth - 340) + "px";
+  c.style.top = Math.min(e.clientY + 10, innerHeight - 240) + "px";
+}
+document.addEventListener("click", (e) => {
+  if (!e.target.closest(".tnode") && !e.target.closest("#card")) $("card").style.display = "none";
+});
+
+function log(msg, cls) {
+  const d = document.createElement("div");
+  if (cls) d.className = cls;
+  d.textContent = new Date().toLocaleTimeString() + "  " + msg;
+  $("log").appendChild(d); $("log").scrollTop = 1e9;
+}
+function toast(msg) {
+  $("toast").textContent = msg; $("toast").style.display = "block";
+  setTimeout(() => ($("toast").style.display = "none"), 3200);
+}
+
+// ---- data feeds: change streams + live call events over one WS ----
+function onChange(m) {
+  if (m.coll === "nodes" && m.doc) {
+    state.nodes.set(m.doc._id, m.doc); renderTree();
+  } else if (m.coll === "calls" && m.doc) {
+    state.call = m.doc;
+    setCounter(m.doc.llmCalls, m.doc.mode);
+    $("modeBadge").textContent = m.doc.mode; $("modeBadge").className = "badge " + m.doc.mode;
+    $("goalLine").textContent = m.doc.goal + "  ·  " + m.doc._id + (m.doc.agent ? "  ·  agent " + m.doc.agent : "");
+    $("simBadge").style.display = m.doc.sim ? "inline-block" : "none";
+  } else if (m.coll === "gym_trees" && m.doc?.active) {
+    $("poolBadge").textContent = "IVR Gym · pool " + m.doc.pool;
+  } else if (m.coll === "paths" && m.doc) {
+    log("path saved: " + m.doc.actions.length + " steps · conf " + m.doc.confidence.toFixed(2), "good");
+  }
+}
+function onCallEvent(m) {
+  const d = m.data || {};
+  switch (m.event) {
+    case "dial": log("dial → " + (state.tree ?? "") + " [" + d.mode + "]", "hl"); break;
+    case "greeting": startWatch(); log("greeting — watch starts", "hl"); break;
+    case "transcript": $("ribbon").innerHTML = "<b>heard:</b> " + (d.text ?? ""); break;
+    case "llm_decision": log("LLM decision (" + d.provider + "): " + (d.options ?? []).length + " options"); break;
+    case "dtmf": flashKey(d.value); log("press " + d.value + (d.burst ? " (burst)" : "")); break;
+    case "utterance": flashSay(d.value); log('say "' + d.value + '"'); break;
+    case "tripwire":
+      markNode(d.node, "checking", d.score + " " + d.verdict, d.verdict);
+      log("tripwire " + d.node.split(":")[1] + " → " + d.score + " " + d.verdict,
+          d.verdict === "diverged" ? "bad" : "good");
+      state.provenance.set(d.node, d);
+      break;
+    case "divergence":
+      markNode(d.staleNode, "diverged");
+      log("DIVERGENCE at " + d.staleNode + " — decayed " + d.decayed + " nodes ×" + d.factor, "bad");
+      toast("Menu changed. Confidence decayed on that branch — re-exploring just that limb.");
+      break;
+    case "reworded_update": log("same menu, reworded (score " + d.score + ") — memory refreshed", "hl"); break;
+    case "cycle_snap": log("recognized a known menu: " + d.now, "hl"); break;
+    case "human": stopWatch(); log("HUMAN reached", "good"); break;
+    case "path_saved": log("muscle memory distilled (" + d.steps + " steps, " + d.llmCalls + " LLM calls)", "good"); break;
+    case "verified_bump": log("replay verified — confidence +" + d.bump + " on " + d.nodes + " nodes", "good"); break;
+    case "panic_forced_divergence": toast("PANIC KEY USED — divergence forced (disclosed)"); break;
+    case "call_done": log("call done: " + d.outcome, d.outcome === "human" ? "good" : "bad"); break;
+  }
+}
+
+function connectWs() {
+  const ws = new WebSocket((location.protocol === "https:" ? "wss://" : "ws://") + location.host + "/ws/ui");
+  ws.onmessage = (ev) => {
+    const m = JSON.parse(ev.data);
+    if (m.kind === "change") onChange(m);
+    else if (m.kind === "call_event") onCallEvent(m);
+    else if (m.kind === "shuffle") { toast("SHUFFLE → pool " + m.pool + " (topology rewritten in MongoDB)"); log("SHUFFLE → pool " + m.pool, "bad"); }
+    else if (m.kind === "call_failed") { log("call failed: " + m.error, "bad"); }
+  };
+  ws.onclose = () => setTimeout(connectWs, 1200);
+}
+
+async function init() {
+  const st = await fetch("/api/state").then((r) => r.json());
+  state.tree = st.tree;
+  $("treeNum").textContent = st.tree;
+  $("poolBadge").textContent = "IVR Gym · pool " + (st.gymPool ?? "—");
+  if (st.simMode) $("simBadge").style.display = "inline-block";
+  const docs = await fetch("/api/tree/" + encodeURIComponent(st.tree)).then((r) => r.json());
+  for (const d of docs) state.nodes.set(d._id, d);
+  renderTree();
+  if (st.lastCall) { state.call = st.lastCall; setCounter(st.lastCall.llmCalls, st.lastCall.mode); }
+  connectWs();
+}
+
+$("shuffleBtn").onclick = () => fetch("/gym/shuffle", { method: "POST" });
+$("callBtn").onclick = () => fetch("/api/call", {
+  method: "POST", headers: { "content-type": "application/json" },
+  body: JSON.stringify({ goal: "pharmacist" }),
+});
+$("agentBBtn").onclick = () => fetch("/api/call", {
+  method: "POST", headers: { "content-type": "application/json" },
+  body: JSON.stringify({ goal: "pharmacist", agent: "B" }),
+});
+// panic keybinds (design §7 — disclosed if used)
+document.addEventListener("keydown", (e) => {
+  if (e.target.tagName === "INPUT") return;
+  if (e.key === "r") { fetch("/api/panic/repair", { method: "POST" }); toast("panic: next tripwire will diverge (disclosed)"); }
+  if (e.key === "n") $("callBtn").onclick();
+});
+init();
+</script>
+</body>
+</html>
