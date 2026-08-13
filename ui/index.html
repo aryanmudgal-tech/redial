@@ -242,7 +242,13 @@
   #watch { font-size: 46px; font-weight: 600; font-family: var(--mono);
     font-variant-numeric: tabular-nums; letter-spacing: -.01em; }
   #watch.done { color: var(--green); text-shadow: 0 0 24px rgba(0,237,100,.4); }
-  #goalLine { font-size: 13.5px; color: var(--dim); font-family: var(--mono); }
+  #goalSel {
+    width: 100%; margin: 4px 0 8px; padding: 9px 12px; border-radius: 9px;
+    background: rgba(4,20,28,.65); border: 1px solid var(--line2); color: var(--text);
+    font-family: var(--disp); font-size: 14px; font-weight: 600; cursor: pointer;
+  }
+  #goalSel:hover { border-color: rgba(0,237,100,.5); }
+  #goalLine { font-size: 12.5px; color: var(--dim); font-family: var(--mono); }
   #log {
     flex: 1; font: 12px/1.65 var(--mono); color: var(--dim);
     overflow: auto; background: rgba(4,20,28,.65); border-radius: 14px; padding: 12px 14px;
@@ -330,7 +336,13 @@
   <section id="rail">
     <div class="stat"><div class="cap">LLM calls · this call</div><div id="llmCount">0</div><div class="zeroTag">pure memory — zero model calls</div></div>
     <div class="stat"><div class="cap">Greeting → human</div><div id="watch">00:00.0</div></div>
-    <div class="stat"><div class="cap">Goal</div><div id="goalLine">pharmacist</div></div>
+    <div class="stat"><div class="cap">Goal</div>
+      <select id="goalSel">
+        <option value="pharmacist">reach a pharmacist</option>
+        <option value="vaccine appointment">book a vaccine appointment</option>
+      </select>
+      <div id="goalLine">—</div>
+    </div>
     <div id="log"></div>
   </section>
 </main>
@@ -732,13 +744,14 @@ async function init() {
 }
 
 $("shuffleBtn").onclick = () => fetch("/gym/shuffle", { method: "POST" });
+const currentGoal = () => $("goalSel").value;
 $("callBtn").onclick = () => fetch("/api/call", {
   method: "POST", headers: { "content-type": "application/json" },
-  body: JSON.stringify({ goal: "pharmacist" }),
+  body: JSON.stringify({ goal: currentGoal() }),
 });
 $("agentBBtn").onclick = () => fetch("/api/call", {
   method: "POST", headers: { "content-type": "application/json" },
-  body: JSON.stringify({ goal: "pharmacist", agent: "B" }),
+  body: JSON.stringify({ goal: currentGoal(), agent: "B" }),
 });
 // panic keybinds (design §7 — disclosed if used)
 document.addEventListener("keydown", (e) => {
