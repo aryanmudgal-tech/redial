@@ -84,6 +84,11 @@
   .tnode .conf { font-size: 12px; color: var(--dim); margin-top: 3px; }
   .tnode.human { border-color: var(--green); box-shadow: 0 0 20px rgba(45,212,167,.25); }
   .tnode.stale { border-color: var(--stale); opacity: .38; filter: grayscale(.9); }
+  .tnode.ghost { border-style: dashed; opacity: .45; }
+  .tnode.ghost .lbl { color: var(--dim); font-weight: 500; }
+  #orphans { margin-top: 40px; padding-top: 14px; border-top: 1px dashed var(--line); }
+  #orphans .cap { font-size: 12px; color: var(--stale); letter-spacing: 2px; margin-bottom: 16px; }
+  #orphans .row { display: flex; gap: 16px; flex-wrap: wrap; }
   .tnode.fresh { animation: pop .5s; }
   .tnode.checking { border-color: var(--cyan); }
   .tnode.diverged { border-color: var(--red); box-shadow: 0 0 26px rgba(230,57,70,.5); }
@@ -229,7 +234,19 @@ function renderTree() {
   let rootId = null;
   for (const id of byId.keys()) if (keyOf(id) === "root") rootId = id;
   if (!rootId) { container.innerHTML = '<div class="tag">no memory yet — first call explores</div>'; return; }
-  container.appendChild(renderNode(rootId, null, new Set()));
+  const seen = new Set([rootId]);
+  container.appendChild(renderNode(rootId, null, seen));
+  // stale limbs: decayed nodes no longer linked from the live tree — memory
+  // that knows it's rotting (TTL will reap it). Rendered grey, not hidden.
+  const orphans = [...byId.keys()].filter((id) => !seen.has(id));
+  if (orphans.length) {
+    const wrap = document.createElement("div"); wrap.id = "orphans";
+    wrap.innerHTML = '<div class="cap">STALE LIMBS — decayed, awaiting TTL</div>';
+    const row = document.createElement("div"); row.className = "row";
+    for (const id of orphans) { seen.add(id); row.appendChild(renderNode(id, null, seen)); }
+    wrap.appendChild(row);
+    container.appendChild(wrap);
+  }
 }
 function renderNode(id, viaAction, seen) {
   const doc = state.nodes.get(id);
@@ -248,10 +265,22 @@ function renderNode(id, viaAction, seen) {
     '<div class="conf">conf ' + conf.toFixed(2) + "</div>";
   n.onclick = (e) => showCard(e, id);
   box.appendChild(n);
-  const kids = (doc?.options ?? []).filter((o) => o.leadsTo && state.nodes.has(o.leadsTo) && !seen.has(o.leadsTo));
-  if (kids.length) {
+  const opts = doc?.options ?? [];
+  const kids = opts.filter((o) => o.leadsTo && state.nodes.has(o.leadsTo) && !seen.has(o.leadsTo));
+  // ghosts: the menu announced these children but no call has descended yet —
+  // the map knows more than it has walked (one descent maps every level it passes)
+  const ghosts = opts.filter((o) => !o.leadsTo && o.label && !/main menu|go back|return/i.test(o.label));
+  if (kids.length || ghosts.length) {
     const row = document.createElement("div"); row.className = "children";
     for (const o of kids) { seen.add(o.leadsTo); row.appendChild(renderNode(o.leadsTo, o, seen)); }
+    for (const o of ghosts) {
+      const g = document.createElement("div"); g.className = "tnodeBox";
+      g.innerHTML =
+        '<div class="tnode ghost"><span class="digit' + (o.action.type === "utterance" ? " utter" : "") + '">' +
+        (o.action.type === "utterance" ? "say " + o.action.value : o.action.value) + "</span>" +
+        '<div class="lbl">' + o.label + '</div><div class="conf">announced · unexplored</div></div>';
+      row.appendChild(g);
+    }
     box.appendChild(row);
   }
   return box;

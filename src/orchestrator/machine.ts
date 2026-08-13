@@ -170,6 +170,8 @@ export class CallMachine {
     let key = startKey;
     const taken: PathAction[] = [...prefix];
     const visits = new Map<string, number>();
+    // last press we made: parent node + the child id we provisionally wrote
+    let lastHop: { parentId: string; childId: string } | null = null;
     for (let depth = 0; depth < 14; depth++) {
       const ev = await this.nextTranscript();
       if (!ev) return this.finish("timeout", null);
@@ -181,6 +183,17 @@ export class CallMachine {
       if (snapped && snapped !== key) {
         await this.event("cycle_snap", { was: key, now: snapped });
         key = snapped;
+        // Re-link: the parent edge we just wrote points at the provisional child
+        // address; aim it at the recognized node instead (keeps BFS distillation
+        // and replay expectNode canonical — no orphaned duplicates).
+        if (lastHop) {
+          const snappedId = nodeId(this.tree, snapped);
+          await nodes().updateOne(
+            { _id: lastHop.parentId, "options.leadsTo": lastHop.childId },
+            { $set: { "options.$.leadsTo": snappedId } },
+          );
+          if (taken.length) taken[taken.length - 1].expectNode = snappedId;
+        }
       }
       await this.event("transcript", { text: ev.text, key });
 
@@ -217,6 +230,7 @@ export class CallMachine {
       taken.push({ ...chosen.action, expectNode: nodeId(this.tree, childKey) });
       await this.event(chosen.action.type, { value: chosen.action.value, from: key, label: chosen.label });
       await this.driver.sendAction(chosen.action);
+      lastHop = { parentId: nodeId(this.tree, key), childId: nodeId(this.tree, childKey) };
       key = childKey;
     }
     return this.finish("too-deep", null);
@@ -259,7 +273,10 @@ export class CallMachine {
           viaCall: this.callId,
           expireAt: ttlDate(CONFIDENCE.ttlDaysUnverified),
         },
-        $setOnInsert: { learnedAt: now, confidence: CONFIDENCE.initial },
+        $setOnInsert: { learnedAt: now },
+        // live re-observation restores at least initial confidence (a decayed
+        // node we just heard again is fresh knowledge, not stale memory)
+        $max: { confidence: CONFIDENCE.initial },
       },
       { upsert: true },
     );
