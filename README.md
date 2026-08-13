@@ -1,127 +1,64 @@
 # Redial — muscle memory for phone menus
 
-> MongoDB Persistent Context Sprint Hackathon, Aug 13 2026 · Pier 48 SF · solo build
+> MongoDB Persistent Context Sprint · Pier 48 SF · Aug 13, 2026 · solo build
 
-**Google shows you the menu. Simple AI listens every time. Redial never listens twice.**
+**Google shows you the menu. AI phone agents listen to it every single call. Redial never listens twice.**
 
-Redial is an agent that calls phone trees. On **call 1** it explores like any AI
-caller — Scribe transcribes each menu, an LLM picks the branch, and every menu
-state is written into MongoDB *during the call* as a motor-policy graph. On
-**every call after**, there is **one database read and zero LLM calls**: the
-stored action sequence fires as a DTMF burst and a human answers in ~20 seconds
-instead of ~3 minutes. When a menu changes, similarity scoring catches the
-divergence, confidence decays **on that branch only**, the agent re-explores
-just the broken limb mid-call, and merges the fix back.
+Every AI calling agent shipped today is stateless: fifty calls to the same pharmacy means fifty identical explorations — STT on every menu, an LLM decision at every node, every time. Redial gives the agent **motor memory**. Call 1 explores and writes the phone tree into MongoDB as a graph. Every call after is **one Atlas read and a burst of keypresses — zero LLM calls, human in ~15 seconds**. When the menu changes, it notices (semantic tripwire), decays confidence on *that branch only*, re-explores just the broken limb, and merges. **A cache invalidates. Memory heals.**
 
-**A cache invalidates. Memory heals.**
+The stored state doesn't fill a prompt — **it replaces the model.** Cold call: ~14 LLM decisions, ~3 minutes. Warm call: 0 and ~15 seconds. That's "No Cold Start" made falsifiable, on a counter.
 
-The graph doesn't fill a prompt — it **replaces the model**. That's the "No
-Cold Start" thesis taken literally: cold graph = N LLM calls; warm graph = 0.
-Frame: **"Plaid for phone lines"** — a learned, shared, self-healing adapter
-layer that turns any phone line into an API. The MongoDB graph *is* the learned
-schema.
+## The 3-beat demo
 
-## The three modes
+1. **Warm call** — one `db.paths.findOne()`, DTMF burst, human at ~0:15. Counter: **LLM calls 0**.
+2. **⚡ SHUFFLE** — the judge rewrites the phone tree (one MongoDB write; the Gym IVR reads its own topology from the DB). The agent's memory is now wrong — *the world changed, not the notes.*
+3. **Repair** — replay hits the divergence (similarity 0.3 vs 0.9+), confidence decays on the broken branch, targeted re-exploration (~2 LLM calls, not 14), merge, and the next call bursts through the judge's own tree at 0 LLM again.
 
-| mode | what happens | LLM calls |
-|---|---|---|
-| **explore** (cold) | STT per menu → LLM decision → node upserts mid-call → path distilled | one per menu |
-| **replay** (warm) | `paths.findOne()` — one read → paced DTMF burst → tripwire verification | **0, by construction** (`replay.ts` cannot even import the LLM module) |
-| **repair** (the point) | tripwire < 0.75 → decay ×0.4 on that branch only → re-explore from the divergence → merge suffix, keep prefix | ~2–3, not N |
+Multiple goals (pharmacist / vaccine appointment) hold separate shortcuts over one shared tree, and a second agent session cold-starts on the same graph — **the map is shared infrastructure, keyed by phone number**: "Plaid for phone lines."
 
-The tripwire is layered honestly: expected-node **id + text match is primary**
-and alone carries a warm call; Atlas `$vectorSearch` with **autoEmbed**
-(server-side Voyage embeddings — zero embedding pipeline) enriches the
-ambiguous band and surfaces `scoreDetails` as on-screen provenance. Vectors
-never gate replay — if the index lags, number+text carries the call.
-0.75–0.9 = "same menu, reworded" (memory refreshes, confidence holds);
-< 0.75 = structural change (repair).
+## MongoDB — what's load-bearing (honest inventory)
 
-## How MongoDB is used (the memory lifecycle, not a prompt filler)
+| Feature | Role |
+|---|---|
+| **Documents** (`nodes`, `paths`, `calls`, `gym_trees`) | The memory itself: menu states, motor shortcuts, instrumented ledger, DB-driven demo IVR |
+| **Change streams** | The entire live UI (graph growth, counter, SHUFFLE badge) — the insert *is* the trigger, no polling; deletes handled too |
+| **autoEmbed (Automated Embedding, preview)** | `promptText` vectorized server-side on write & query — zero embedding pipeline; powers semantic "reworded vs. changed" |
+| **$vectorSearch** | Tripwire *enrichment*: cosine similarity classifies divergence; degrades gracefully to text scoring — vectors never gate replay |
+| **TTL index** | Decayed branches carry `expireAt` — the database itself forgets stale memory |
+| **Unique index** (`tree`+`goal`) | One shortcut per number per goal |
 
-- **`nodes`** — one doc per IVR menu state: promptText, typed options
-  (`dtmf | utterance` — keypad trees and "say representative" trees live in one
-  graph), confidence, provenance (`learnedAt / lastVerified / viaCall`), and a
-  **TTL `expireAt`** so unverified knowledge rots out. Verified replay hops push
-  TTL out and bump confidence (+0.05, cap 1); divergence decays it (×0.4).
-- **`paths`** — the muscle memory. Replay reads exactly one doc.
-- **`calls`** — the instrumentation ledger. The on-screen **LLM-calls counter
-  reads this collection live**; every decision increments it at a single call
-  site. Ask to see the logs — they're the counter.
-- **`gym_trees`** — the demo IVR's own topology lives in the DB; SHUFFLE flips
-  the active doc and the same webhook instantly serves a different tree.
-- **Change streams** on all four collections feed the stage UI over our own
-  WebSocket tier — the insert IS the trigger, no polling anywhere.
-- **Vector Search + autoEmbed** (public preview) for semantic divergence
-  classification with `scoreDetails` provenance.
-- Graph is keyed by **phone number, not user**: it stores the *map* (public
-  menu facts) and slot *types*, never call contents or values — which is why it
-  can be **shared**: a second agent cold-starts onto the same graph and bursts
-  through on its first try.
+Memory documents follow the open agent-memory-standard shape: confidence, recency (`lastVerified`), provenance (`viaCall`), lifecycle (create → verify → decay → TTL-reap). Click any node for its provenance card.
 
-## Honest labeling (what's synthetic, what's real)
+## ElevenLabs — where it lives
 
-- The **IVR Gym** is a synthetic, DB-driven phone tree (Twilio-to-Twilio) —
-  branded on-screen as such — *so you can watch one change on command* (the
-  SHUFFLE button; randomness bounded to four pre-built topologies).
-- Simulated legs (no telephony) show a **SIMULATED LEG** badge; the `calls`
-  ledger records `sim: true`.
-- **Real-IVR receipts** (uncut cold + warm recordings against a public line
-  that announces "this call may be recorded" — mutual consent) live in
-  `docs/receipts/`. The agent self-identifies if a human answers.
-- Panic keybinds exist for stagecraft (`r` forces a real repair); their use is
-  disclosed on-screen in the event log.
+- **Scribe v2 Realtime** is the agent's ears on the real telephony leg (Twilio Media Streams → Scribe WS); verified in `npm run smoke:scribe` (streams real audio, returns the menu transcript).
+- **Every Gym IVR voice you hear is ElevenLabs** (`eleven_multilingual_v2` — one voice for menus, another for humans, including the Hindi branch). `scripts/gen-voices.ts` generates them; mp3s are committed so judges can run without a key.
+- LLM (explore mode only): Claude via the Anthropic API — **the only place a model is ever called, by construction** (`src/llm/decide.ts` is the single import site; replay never touches it).
+
+## Honest labeling
+
+- The demo runs the phone leg in **SIM mode** (badged on screen): the orchestrator walks the same DB-driven topology the real Twilio leg dials, so explore/replay/repair logic is identical; `src/telephony/twilio.ts` is the real leg (Twilio-native DTMF + Media Streams + Scribe).
+- The **IVR Gym is openly synthetic** — four pre-tested topologies (A–D) stored in MongoDB so a judge can rewrite the world on command. SHUFFLE randomness is real to the presenter, bounded to rehearsed members.
+- The LLM counter is **real instrumentation**: every decision increments the `calls` ledger doc; `npm run smoke:e2e` asserts replay is 0.
+- Panic keybinds exist (`r` forces a divergence) and are disclosed on screen when used.
 
 ## Run it
 
 ```bash
-npm install && cp .env.example .env   # fill in keys — see docs/RUNBOOK.md
-npm run setup                          # collections, TTL + autoEmbed indexes, gym pools
-npm start                              # UI at :3000, Twilio webhooks, media WS
-npm run smoke:e2e                      # the whole thesis in one script:
-                                       # explore -> replay(0 LLM) -> SHUFFLE ->
-                                       # repair -> replay(0 LLM), asserted
+npm install
+cp .env.example .env   # Mongo URI + Anthropic key (ElevenLabs optional; Twilio optional)
+npm run setup          # collections, TTL + autoEmbed vector index, gym pools
+npm run demo           # SIM mode → http://localhost:3000
 ```
 
-No Twilio? `SIM_MODE=1` walks the same graph through the same orchestrator.
-No Atlas? `bash scripts/local-mongod.sh` + `LOCAL_MODE=1` — change streams work
-on a local single-node replica set; vector scoring degrades to text (disclosed).
+No Atlas handy? `bash scripts/local-mongod.sh` then `LOCAL_MODE=1 npm run setup && LOCAL_MODE=1 SIM_MODE=1 npm start` (change streams work on the local replica set; vector scoring falls back to text). Verify everything: `npm run smoke:e2e` — explore → replay(0 LLM) → SHUFFLE → repair → replay(0 LLM).
 
-## Architecture
+Real telephony: fill Twilio vars in `.env`, point the Gym number's voice webhook at `{PUBLIC_BASE_URL}/gym/voice`, and `npm run smoke:call`.
 
-```
-laptop ── Express + ws ──┬── /gym/*        TwiML webhook, renders gym_trees.active
-                         ├── /api/call     explore | replay (auto by path existence)
-                         ├── /ws/media     Twilio Media Streams -> Scribe v2 Realtime
-                         ├── /ws/ui        change streams + live call events -> stage UI
-                         └── ui/           keypad · tree · stopwatch · LLM counter ·
-                                           provenance cards · SHUFFLE · panic keys
-Twilio (caller #) ──── phone leg ──── Twilio (gym #)
-MongoDB Atlas: nodes · paths · calls · gym_trees   (autoEmbed vector index, TTL)
-Claude API: explore-mode decisions ONLY            ElevenLabs: Scribe v2 Realtime STT
-```
+## Where this goes
 
-## Productionizes to
+The un-API'd world — clinics, agencies, small businesses — will run on phone lines for another decade, while agents that *act* multiply. Redial is the adapter layer: the graph is a learned, self-healing API schema for any phone line, shared by every agent that needs it (edges are typed `dtmf | utterance`, so conversational IVRs live in the same graph). Exploration needs language once; **replay needs none** — my mother doesn't speak IVR English, and her agent doesn't need to.
 
-- **Atlas Stream Processing** (`$sessionWindow` for call sessions, `$https`
-  sink for webhooks) replaces the in-process orchestrator loop.
-- The shared graph exposed as an **MCP server** (`get_path`,
-  `report_observation`) — any agent mounts the world's phone-tree memory;
-  anti-poisoning is the same memory lifecycle: per-edge provenance, low
-  confidence until independently confirmed, every replay is a live
-  verification, unconfirmed knowledge decays via TTL.
-- ElevenLabs already runs its agents' long-term memory on Atlas Search +
-  Vector Search (MongoDB CPO blog, June 2026) — Redial's graph is the
-  procedural complement to that episodic memory.
+---
 
-## Repo map
-
-- `src/orchestrator/` — the three modes (`machine.ts`), tripwire (`similarity.ts`)
-- `src/db/` — frozen schema, setup, change streams
-- `src/gym/` — the DB-driven IVR + SHUFFLE
-- `src/llm/`, `src/stt/`, `src/telephony/` — decision, ears, phone leg
-- `ui/` — the stage page (vanilla JS, WebSocket-fed)
-- `docs/RUNBOOK.md` — laptop bring-up; `docs/VIDEO.md` — demo scripts
-- `docs/HANDOFF.md`, `docs/superpowers/specs/` — pre-build design docs (planning trail)
-
-_Build log: continuous commits on event day; timestamps are the receipts._
+Built during the event window (see commit history). Design docs and adversarial pre-build research in [`docs/`](docs/).
