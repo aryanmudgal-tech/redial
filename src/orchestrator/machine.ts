@@ -1,0 +1,456 @@
+/**
+ * The three modes (design §4). One machine drives a call via a CallDriver.
+ *
+ *  explore: per menu -> decide (THE only LLM call site, counted) -> upsert node
+ *           -> action -> descend; terminal -> outcome + distill paths doc.
+ *  replay:  ONE paths.findOne -> greeting -> paced action burst -> per-hop
+ *           tripwire (id+text primary, vector enrichment) -> 0 LLM calls.
+ *  repair:  tripwire diverged -> decay that branch only -> explore FROM the
+ *           divergence -> merge suffix, keep prefix. Memory heals.
+ *
+ * Node addresses are press-paths ("root", "root.3", "root.3.1") so a branch's
+ * downstream is exactly an _id prefix match — decay touches only the broken limb.
+ */
+import { calls, nodes, paths } from "../db/client.js";
+import {
+  CallDoc,
+  CallMode,
+  CONFIDENCE,
+  MenuAction,
+  MenuOption,
+  NodeDoc,
+  PathAction,
+  PathDoc,
+  nodeId,
+  ttlDate,
+} from "../db/schema.js";
+import { CallDriver, TranscriptEvent } from "./driver.js";
+import { decide } from "../llm/decide.js";
+import { tripwire, textScore, classify } from "./similarity.js";
+import { bus } from "../bus.js";
+
+const TRANSCRIPT_TIMEOUT_MS = Number(process.env.TRANSCRIPT_TIMEOUT_MS ?? 25000);
+const BURST_GAP_MS = Number(process.env.BURST_GAP_MS ?? 700);
+
+/** Panic keybind 'r' (disclosed if used): force next tripwire to diverge. */
+export const panic = { forceDiverge: false };
+
+const HUMAN_RE = /(how can i help|how may i help|this is [a-z]+|speaking\b|kaise madad)/i;
+const VOICEMAIL_RE = /(leave a message|after the tone|not available|voicemail)/i;
+
+export interface RunResult {
+  callId: string;
+  mode: CallMode;
+  llmCalls: number;
+  seconds: number | null;
+  outcome: string;
+}
+
+export class CallMachine {
+  private callId = "";
+  private llmCalls = 0;
+  private greetingAt: Date | null = null;
+  private startedAt = new Date();
+  private queue: TranscriptEvent[] = [];
+  private waiter: ((ev: TranscriptEvent | null) => void) | null = null;
+
+  constructor(
+    private driver: CallDriver,
+    private tree: string,
+    private goal: string,
+    private agent: string = "A",
+  ) {
+    driver.on("transcript", (ev: TranscriptEvent) => {
+      if (this.waiter) {
+        const w = this.waiter;
+        this.waiter = null;
+        w(ev);
+      } else {
+        this.queue.push(ev);
+      }
+    });
+  }
+
+  // ---------- ledger (the honest counter lives here) ----------
+
+  private async openLedger(mode: CallMode): Promise<void> {
+    const n = (await calls().countDocuments()) + 1;
+    this.callId = `call_${String(n).padStart(3, "0")}`;
+    this.startedAt = new Date();
+    const doc: CallDoc & { agent?: string } = {
+      _id: this.callId,
+      tree: this.tree,
+      goal: this.goal,
+      mode,
+      llmCalls: 0,
+      sim: this.driver.sim,
+      startedAt: this.startedAt,
+      events: [],
+      agent: this.agent,
+    };
+    await calls().insertOne(doc);
+  }
+
+  private async event(kind: string, data?: unknown): Promise<void> {
+    const t = new Date();
+    await calls().updateOne({ _id: this.callId }, { $push: { events: { t, kind, data } } });
+    bus.emitUi({ kind: "call_event", callId: this.callId, tree: this.tree, event: kind, data, t: t.toISOString() });
+  }
+
+  /** THE single LLM-decision call site. Nothing else may call decide(). */
+  private async llmDecide(transcript: string) {
+    const d = await decide(this.goal, transcript);
+    this.llmCalls++;
+    await calls().updateOne({ _id: this.callId }, { $inc: { llmCalls: 1 } });
+    await this.event("llm_decision", {
+      provider: d.provider,
+      options: d.options.map((o) => `${o.action.type}:${o.action.value} ${o.label}`),
+      chosenIndex: d.chosenIndex,
+    });
+    return d;
+  }
+
+  private nextTranscript(): Promise<TranscriptEvent | null> {
+    if (this.queue.length) return Promise.resolve(this.queue.shift()!);
+    return new Promise((resolve) => {
+      this.waiter = resolve;
+      setTimeout(() => {
+        if (this.waiter === resolve) {
+          this.waiter = null;
+          resolve(null);
+        }
+      }, TRANSCRIPT_TIMEOUT_MS);
+    });
+  }
+
+  private terminalOf(ev: TranscriptEvent): "human" | "voicemail" | "dead-end" | null {
+    if (ev.terminal) return ev.terminal; // sim knows the truth
+    if (HUMAN_RE.test(ev.text)) return "human";
+    if (VOICEMAIL_RE.test(ev.text)) return "voicemail";
+    return null;
+  }
+
+  private async markGreeting(): Promise<void> {
+    if (!this.greetingAt) {
+      this.greetingAt = new Date();
+      await calls().updateOne({ _id: this.callId }, { $set: { greetingAt: this.greetingAt } });
+      await this.event("greeting");
+    }
+  }
+
+  private async finish(outcome: string, humanAt: Date | null): Promise<RunResult> {
+    if (humanAt) {
+      await calls().updateOne({ _id: this.callId }, { $set: { humanAt } });
+    }
+    await this.event("call_done", { outcome });
+    await this.driver.hangup().catch(() => {});
+    const seconds =
+      humanAt && this.greetingAt ? (humanAt.getTime() - this.greetingAt.getTime()) / 1000 : null;
+    const mode = (await calls().findOne({ _id: this.callId }))?.mode ?? "explore";
+    return { callId: this.callId, mode, llmCalls: this.llmCalls, seconds, outcome };
+  }
+
+  // ---------- explore ----------
+
+  async runExplore(): Promise<RunResult> {
+    await this.openLedger("explore");
+    await this.driver.dial();
+    await this.event("dial", { tree: this.tree, mode: "explore" });
+    const actions = await this.exploreFrom("root", []);
+    return actions;
+  }
+
+  /**
+   * Explore loop starting at `startKey`, with `prefix` actions already taken.
+   * Used by both cold explore (root, []) and repair (divergence point, kept prefix).
+   * Handles remapped trees: recognizes menus it already knows (cycle snap), and
+   * backtracks via "main menu" options when the goal isn't under this limb.
+   */
+  private async exploreFrom(startKey: string, prefix: PathAction[]): Promise<RunResult> {
+    let key = startKey;
+    const taken: PathAction[] = [...prefix];
+    const visits = new Map<string, number>();
+    for (let depth = 0; depth < 14; depth++) {
+      const ev = await this.nextTranscript();
+      if (!ev) return this.finish("timeout", null);
+      await this.markGreeting();
+
+      // Cycle snap: if this transcript matches a menu we already know (~exactly),
+      // we're THERE — canonical address, no duplicate nodes ("I've heard this before").
+      const snapped = await this.snapToKnown(ev.text);
+      if (snapped && snapped !== key) {
+        await this.event("cycle_snap", { was: key, now: snapped });
+        key = snapped;
+      }
+      await this.event("transcript", { text: ev.text, key });
+
+      const seen = (visits.get(key) ?? 0) + 1;
+      visits.set(key, seen);
+      if (seen > 2) return this.finish("loop-detected", null);
+
+      const term = this.terminalOf(ev);
+      if (term) {
+        await this.writeNode(key, ev.text, [], term);
+        if (term === "human") {
+          const humanAt = new Date();
+          await this.event("human", { text: ev.text });
+          await this.distillPath(taken, humanAt);
+          return this.finish("human", humanAt);
+        }
+        return this.finish(term, null);
+      }
+
+      const d = await this.llmDecide(ev.text);
+      if (d.chosenIndex < 0 || !d.options.length) {
+        await this.writeNode(key, ev.text, d.options, "dead-end");
+        return this.finish("dead-end", null);
+      }
+      const chosen = d.options[d.chosenIndex];
+      const nav = /\b(main menu|go back|return|previous menu)\b/i.test(chosen.label);
+      const childKey = nav
+        ? "root" // gym + most IVRs: the escape hatch returns to the top
+        : `${key}.${chosen.action.type === "utterance" ? "u-" + chosen.action.value : chosen.action.value}`;
+      const opts = d.options.map((o, i) =>
+        i === d.chosenIndex ? { ...o, leadsTo: nodeId(this.tree, childKey) } : o,
+      );
+      await this.writeNode(key, ev.text, opts, null);
+      taken.push({ ...chosen.action, expectNode: nodeId(this.tree, childKey) });
+      await this.event(chosen.action.type, { value: chosen.action.value, from: key, label: chosen.label });
+      await this.driver.sendAction(chosen.action);
+      key = childKey;
+    }
+    return this.finish("too-deep", null);
+  }
+
+  /** Match a live transcript against every known node of this tree (they're few). */
+  private async snapToKnown(text: string): Promise<string | null> {
+    const known = await nodes()
+      .find({ tree: this.tree }, { projection: { promptText: 1 } })
+      .toArray();
+    let bestKey: string | null = null;
+    let bestScore = 0;
+    for (const n of known) {
+      const s = textScore(n.promptText, text);
+      if (s > bestScore) {
+        bestScore = s;
+        bestKey = n._id.split(":")[1];
+      }
+    }
+    return bestScore >= 0.9 ? bestKey : null;
+  }
+
+  private async writeNode(
+    key: string,
+    promptText: string,
+    options: MenuOption[],
+    outcome: NodeDoc["outcome"],
+  ): Promise<void> {
+    const _id = nodeId(this.tree, key);
+    const now = new Date();
+    await nodes().updateOne(
+      { _id },
+      {
+        $set: {
+          tree: this.tree,
+          promptText,
+          options,
+          outcome,
+          lastVerified: now,
+          viaCall: this.callId,
+          expireAt: ttlDate(CONFIDENCE.ttlDaysUnverified),
+        },
+        $setOnInsert: { learnedAt: now, confidence: CONFIDENCE.initial },
+      },
+      { upsert: true },
+    );
+    await this.event("node_write", { _id, key, outcome });
+  }
+
+  /**
+   * Distill muscle memory FROM THE GRAPH (BFS root -> human over leadsTo edges),
+   * not from the walk — a repair that detoured through dead limbs still yields
+   * the direct path. Falls back to the actions actually taken.
+   */
+  private async graphPath(): Promise<PathAction[] | null> {
+    const all = await nodes().find({ tree: this.tree }).toArray();
+    const byId = new Map(all.map((n) => [n._id, n]));
+    const rootId = nodeId(this.tree, "root");
+    if (!byId.has(rootId)) return null;
+    const queue: { id: string; actions: PathAction[] }[] = [{ id: rootId, actions: [] }];
+    const seen = new Set<string>([rootId]);
+    while (queue.length) {
+      const { id, actions } = queue.shift()!;
+      const node = byId.get(id)!;
+      if (node.outcome === "human") return actions.length ? actions : null;
+      for (const o of node.options) {
+        if (o.leadsTo && byId.has(o.leadsTo) && !seen.has(o.leadsTo)) {
+          seen.add(o.leadsTo);
+          queue.push({
+            id: o.leadsTo,
+            actions: [...actions, { ...o.action, expectNode: o.leadsTo }],
+          });
+        }
+      }
+    }
+    return null;
+  }
+
+  private async distillPath(taken: PathAction[], humanAt: Date): Promise<void> {
+    const actions = (await this.graphPath()) ?? taken;
+    const seconds = this.greetingAt ? (humanAt.getTime() - this.greetingAt.getTime()) / 1000 : 0;
+    const now = new Date();
+    const update: Partial<PathDoc> = {
+      actions,
+      confidence: CONFIDENCE.initial,
+      stats: { llmCalls: this.llmCalls, seconds: Math.round(seconds * 10) / 10 },
+      lastVerified: now,
+      viaCall: this.callId,
+    };
+    await paths().updateOne(
+      { tree: this.tree, goal: this.goal },
+      { $set: update, $setOnInsert: { learnedAt: now } },
+      { upsert: true },
+    );
+    await this.event("path_saved", { steps: actions.length, llmCalls: this.llmCalls });
+  }
+
+  // ---------- replay (+ repair on divergence) ----------
+
+  async runReplay(): Promise<RunResult> {
+    // THE one read (design: "one Atlas read at greeting")
+    const path = await paths().findOne({ tree: this.tree, goal: this.goal });
+    if (!path) throw new Error(`no learned path for ${this.tree} goal="${this.goal}" — explore first`);
+    await this.openLedger("replay");
+    await this.event("path_read", { steps: path.actions.length, reads: 1, confidence: path.confidence });
+    await this.driver.dial();
+    await this.event("dial", { tree: this.tree, mode: "replay" });
+
+    const verifiedNodeIds: string[] = [];
+    // hop -1 = the root greeting itself; hops 0..n-1 = after each action
+    let expectId = nodeId(this.tree, "root");
+    for (let hop = -1; hop < path.actions.length; hop++) {
+      const ev = await this.nextTranscript();
+      if (!ev) return this.finish("timeout", null);
+      await this.markGreeting();
+      await this.event("transcript", { text: ev.text, expect: expectId });
+
+      const expected = await nodes().findOne({ _id: expectId });
+      const remembered = expected?.promptText ?? "";
+      let tw = await tripwire(expectId, this.tree, remembered, ev.text);
+      if (panic.forceDiverge) {
+        panic.forceDiverge = false;
+        tw = { ...tw, score: Math.min(tw.score, 0.31), verdict: "diverged" };
+        await this.event("panic_forced_divergence", { disclosed: true });
+      }
+      await this.event("tripwire", {
+        node: expectId,
+        score: Math.round(tw.score * 100) / 100,
+        method: tw.method,
+        verdict: tw.verdict,
+        scoreDetails: tw.scoreDetails ?? null,
+      });
+      await nodes().updateOne(
+        { _id: expectId },
+        {
+          $set: {
+            lastCheck: {
+              at: new Date(),
+              score: tw.score,
+              method: tw.method,
+              verdict: tw.verdict,
+              scoreDetails: tw.scoreDetails,
+            },
+          },
+        },
+      );
+
+      if (tw.verdict === "diverged") {
+        // ---------- repair ----------
+        const keptPrefix = path.actions.slice(0, hop + 1); // presses that got us here still stand
+        return this.repairFrom(expectId, ev, keptPrefix);
+      }
+      if (tw.verdict === "reworded") {
+        // same menu, new words: keep path, refresh memory, confidence holds
+        await nodes().updateOne({ _id: expectId }, { $set: { promptText: ev.text } });
+        await this.event("reworded_update", { node: expectId, score: tw.score });
+      }
+      verifiedNodeIds.push(expectId);
+
+      const term = this.terminalOf(ev);
+      if (term === "human") {
+        const humanAt = new Date();
+        await this.event("human", { text: ev.text });
+        await this.bumpVerified(verifiedNodeIds, path);
+        return this.finish("human", humanAt);
+      }
+      if (hop + 1 < path.actions.length) {
+        const action = path.actions[hop + 1];
+        await new Promise((r) => setTimeout(r, BURST_GAP_MS));
+        await this.event(action.type, { value: action.value, burst: true });
+        await this.driver.sendAction(action as MenuAction);
+        expectId = action.expectNode;
+      } else if (!term) {
+        // actions exhausted but no human greeting where one was expected
+        return this.repairFrom(expectId, ev, path.actions.slice());
+      } else {
+        return this.finish(term ?? "done", null);
+      }
+    }
+    return this.finish("done", null);
+  }
+
+  /** Divergence: decay ONLY the broken limb, then explore from here. Cache invalidates; memory heals. */
+  private async repairFrom(
+    staleId: string,
+    currentMenu: TranscriptEvent,
+    keptPrefix: PathAction[],
+  ): Promise<RunResult> {
+    await calls().updateOne({ _id: this.callId }, { $set: { mode: "repair" } });
+    const esc = staleId.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const decay = await nodes().updateMany(
+      { tree: this.tree, _id: { $regex: `^${esc}(\\.|$)` } },
+      [
+        {
+          $set: {
+            confidence: { $round: [{ $multiply: ["$confidence", CONFIDENCE.decayFactor] }, 3] },
+          },
+        },
+      ],
+    );
+    await this.event("divergence", {
+      staleNode: staleId,
+      decayed: decay.modifiedCount,
+      factor: CONFIDENCE.decayFactor,
+      keptPrefixSteps: keptPrefix.length,
+    });
+    // We are AT the changed menu; its address (press-path) is staleId's key.
+    const staleKey = staleId.split(":")[1];
+    this.queue.unshift(currentMenu); // hand the already-heard menu to the explore loop
+    return this.exploreFrom(staleKey, keptPrefix);
+  }
+
+  private async bumpVerified(nodeIds: string[], path: PathDoc): Promise<void> {
+    const now = new Date();
+    await nodes().updateMany({ _id: { $in: nodeIds as unknown as string[] } }, [
+      {
+        $set: {
+          confidence: { $min: [1, { $round: [{ $add: ["$confidence", CONFIDENCE.verifyBump] }, 3] }] },
+          lastVerified: now,
+          expireAt: ttlDate(CONFIDENCE.ttlDaysVerified),
+        },
+      },
+    ]);
+    await paths().updateOne(
+      { tree: path.tree, goal: path.goal },
+      [
+        {
+          $set: {
+            confidence: { $min: [1, { $add: ["$confidence", CONFIDENCE.verifyBump] }] },
+            lastVerified: now,
+          },
+        },
+      ],
+    );
+    await this.event("verified_bump", { nodes: nodeIds.length, bump: CONFIDENCE.verifyBump });
+  }
+}
