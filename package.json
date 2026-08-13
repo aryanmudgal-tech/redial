@@ -6,6 +6,7 @@
   "description": "Redial — muscle memory for phone menus. Explore once, replay forever, heal on change.",
   "scripts": {
     "dev": "tsx watch src/server.ts",
+    "demo": "SIM_MODE=1 tsx src/server.ts",
     "start": "tsx src/server.ts",
     "setup": "tsx src/db/setup.ts",
     "seed:demo": "tsx scripts/seed-demo.ts",

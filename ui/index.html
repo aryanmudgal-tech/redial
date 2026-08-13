@@ -5,16 +5,18 @@
 <title>Redial — muscle memory for phone menus</title>
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <style>
+  /* MongoDB LeafyGreen dark-mode tokens — see docs/DESIGN.md */
   :root {
-    --bg: #0b0e14; --panel: #121826; --panel2: #0f141f; --line: #1f2a3d;
-    --text: #e8edf6; --dim: #8494ad;
-    --cyan: #4cc9f0; --green: #2dd4a7; --amber: #f4a261; --red: #e63946;
-    --stale: #4a5568;
+    --bg: #001E2B; --panel: #1C2D38; --panel2: #112733; --line: #3D4F58;
+    --text: #E8EDEB; --dim: #889397;
+    --cyan: #00ED64; --green: #00ED64; --amber: #FFC010; --red: #DB3030;
+    --blue: #0498EC; --greenD: #00684A; --greenL: #71F6BA;
+    --stale: #5C6C75;
   }
   * { box-sizing: border-box; margin: 0; }
   body {
     background: var(--bg); color: var(--text);
-    font-family: "SF Pro Display", "Segoe UI", system-ui, sans-serif;
+    font-family: "Euclid Circular A", "Helvetica Neue", -apple-system, system-ui, sans-serif;
     height: 100vh; display: flex; flex-direction: column; overflow: hidden;
   }
   header {
@@ -37,11 +39,14 @@
   .spacer { flex: 1; }
   button {
     background: var(--panel); color: var(--text); border: 1px solid var(--line);
-    padding: 10px 18px; border-radius: 10px; font-size: 15px; font-weight: 700;
+    padding: 10px 18px; border-radius: 6px; font-size: 15px; font-weight: 700;
     cursor: pointer; letter-spacing: 1px;
   }
-  button:hover { border-color: var(--cyan); }
-  #shuffleBtn { background: #2a1620; border-color: var(--red); color: var(--red); font-size: 17px; }
+  button:hover { border-color: var(--green); }
+  /* LeafyGreen primary button: green fill, MongoDB-black text */
+  #callBtn { background: var(--green); border-color: var(--greenD); color: #001E2B; }
+  #callBtn:hover { background: var(--greenL); border-color: var(--greenL); }
+  #shuffleBtn { background: var(--panel2); border-color: var(--red); color: var(--red); font-size: 17px; }
   #shuffleBtn:hover { background: var(--red); color: #fff; }
   main { flex: 1; display: grid; grid-template-columns: 300px 1fr 340px; min-height: 0; }
   section { padding: 16px; min-height: 0; }
@@ -55,8 +60,8 @@
     background: var(--panel); border: 1px solid var(--line); color: var(--dim);
     transition: all .08s;
   }
-  .key.flash { background: var(--cyan); color: #06222e; border-color: var(--cyan);
-    box-shadow: 0 0 34px var(--cyan); transform: scale(1.07); }
+  .key.flash { background: var(--green); color: #001E2B; border-color: var(--green);
+    box-shadow: 0 0 34px rgba(0,237,100,.55); transform: scale(1.07); }
   #sayChip {
     text-align: center; padding: 12px; border-radius: 12px; font-size: 20px; font-weight: 700;
     background: var(--panel); border: 1px dashed var(--line); color: var(--dim); min-height: 52px;
@@ -90,7 +95,7 @@
   #orphans .cap { font-size: 12px; color: var(--stale); letter-spacing: 2px; margin-bottom: 16px; }
   #orphans .row { display: flex; gap: 16px; flex-wrap: wrap; }
   .tnode.fresh { animation: pop .5s; }
-  .tnode.checking { border-color: var(--cyan); }
+  .tnode.checking { border-color: var(--blue); }
   .tnode.diverged { border-color: var(--red); box-shadow: 0 0 26px rgba(230,57,70,.5); }
   @keyframes pop { 0% { transform: scale(.6); opacity: 0; } 100% { transform: scale(1); opacity: 1; } }
   .scoreChip {
@@ -108,10 +113,10 @@
   #llmCount { font-size: 78px; font-weight: 800; line-height: 1.05; font-variant-numeric: tabular-nums; }
   #llmCount.zero { color: var(--green); text-shadow: 0 0 30px rgba(45,212,167,.45); }
   #llmCount.hot { color: var(--amber); }
-  #watch { font-size: 56px; font-weight: 700; font-family: ui-monospace, "SF Mono", Menlo, monospace; }
+  #watch { font-size: 56px; font-weight: 700; font-family: "Source Code Pro", ui-monospace, "SF Mono", Menlo, monospace; }
   #watch.done { color: var(--green); }
   #goalLine { font-size: 15px; color: var(--dim); }
-  #log { flex: 1; font: 12.5px/1.55 ui-monospace, Menlo, monospace; color: var(--dim);
+  #log { flex: 1; font: 12.5px/1.55 "Source Code Pro", ui-monospace, Menlo, monospace; color: var(--dim);
     overflow: auto; background: var(--panel2); border-radius: 12px; padding: 10px; border: 1px solid var(--line); }
   #log .hl { color: var(--cyan); } #log .bad { color: var(--red); } #log .good { color: var(--green); }
 
@@ -140,7 +145,7 @@
 <body>
 <header>
   <h1>RE<span>DIAL</span></h1>
-  <span class="tag">muscle memory for phone menus · the graph is the policy</span>
+  <span class="tag">muscle memory for phone menus · the graph is the policy · <b style="color:var(--green)">built on MongoDB Atlas</b></span>
   <span id="simBadge" class="badge">SIMULATED LEG</span>
   <span id="poolBadge" class="badge">IVR Gym · pool —</span>
   <span id="modeBadge" class="badge">idle</span>
@@ -342,6 +347,12 @@ function toast(msg) {
 
 // ---- data feeds: change streams + live call events over one WS ----
 function onChange(m) {
+  // deletes (e.g. seed:demo reset with the UI open): drop phantom docs, re-render
+  if (m.op === "delete" && m.docId != null) {
+    if (m.coll === "nodes") { state.nodes.delete(m.docId); state.provenance.delete(m.docId); renderTree(); }
+    else if (m.coll === "calls") { setCounter(0); $("modeBadge").textContent = "idle"; $("modeBadge").className = "badge"; }
+    return;
+  }
   if (m.coll === "nodes" && m.doc) {
     if (m.doc.tree !== state.tree) return; // foreign-tree events never touch the stage tree
     state.nodes.set(m.doc._id, m.doc); renderTree();
