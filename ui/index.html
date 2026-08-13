@@ -254,8 +254,16 @@
     overflow: auto; background: rgba(4,20,28,.65); border-radius: 14px; padding: 12px 14px;
     border: 1px solid var(--line);
   }
+  #log::before {
+    content: "ATLAS OPERATIONS · LIVE"; display: block; font-family: var(--disp);
+    font-size: 10px; letter-spacing: .24em; color: var(--dim); font-weight: 600;
+    margin-bottom: 6px;
+  }
   #log::-webkit-scrollbar { width: 6px; } #log::-webkit-scrollbar-thumb { background: var(--line2); border-radius: 3px; }
   #log .hl { color: var(--blue); } #log .bad { color: var(--red); } #log .good { color: var(--green); }
+  #log .dbop { color: var(--greenL); padding-left: 2px; }
+  #log .dbop .leaf { color: var(--green); margin-right: 6px; font-size: 10px; }
+  #log .dbop b { color: var(--green); } #log .dbop i { color: var(--dim); font-style: normal; }
 
   /* ── transcript ribbon ── */
   #ribbon {
@@ -630,6 +638,28 @@ function log(msg, cls) {
   d.textContent = new Date().toLocaleTimeString() + "  " + msg;
   $("log").appendChild(d); $("log").scrollTop = 1e9;
 }
+// Atlas operation line: every entry mirrors a real MongoDB op from the ledger
+function dbop(op) {
+  const d = document.createElement("div");
+  d.className = "dbop";
+  d.innerHTML = '<span class="leaf">⬢</span>' + op;
+  $("log").appendChild(d); $("log").scrollTop = 1e9;
+}
+// ElevenLabs-voiced IVR playback: audio pre-generated per prompt (djb2 hash)
+function textHash(s) {
+  let h = 5381;
+  for (let i = 0; i < s.length; i++) h = ((h << 5) + h + s.charCodeAt(i)) >>> 0;
+  return h.toString(16);
+}
+let currentAudio = null, muted = false;
+function playPrompt(text) {
+  if (muted || !text) return;
+  try {
+    if (currentAudio) currentAudio.pause();
+    currentAudio = new Audio("/audio/" + textHash(text) + ".mp3");
+    currentAudio.play().catch(() => {}); // missing file / autoplay: silent no-op
+  } catch { /* audio is garnish, never a dependency */ }
+}
 function toast(msg) {
   $("toast").textContent = msg; $("toast").style.display = "block";
   setTimeout(() => ($("toast").style.display = "none"), 3200);
@@ -676,7 +706,16 @@ function onCallEvent(m) {
       document.querySelectorAll("#edges path").forEach((p) => p.classList.remove("walked", "dead"));
       break;
     case "greeting": if (isCurrent) startWatch(); log("greeting — watch starts", "hl"); break;
-    case "transcript": $("ribbon").innerHTML = "<b>heard</b> " + (d.text ?? ""); break;
+    case "transcript":
+      $("ribbon").innerHTML = "<b>heard</b> " + (d.text ?? "");
+      playPrompt(d.text);
+      break;
+    case "path_read":
+      dbop('db.paths.findOne({tree:"' + state.tree + '", goal:"' + (state.call?.goal ?? "") + '"}) → shortcut · <b>the one read</b>');
+      break;
+    case "node_write":
+      dbop("db.nodes.updateOne({_id:…}, {$set:{promptText, options, confidence}}, {upsert:true}) <i>· autoEmbed vectorizes on write</i>");
+      break;
     case "llm_decision": log("LLM decision (" + d.provider + "): " + (d.options ?? []).length + " options"); break;
     case "dtmf": flashKey(d.value); log("press " + d.value + (d.burst ? " (burst)" : "")); break;
     case "utterance": flashSay(d.value); log('say "' + d.value + '"'); break;
@@ -691,12 +730,16 @@ function onCallEvent(m) {
     case "divergence":
       markNode(d.staleNode, "diverged");
       log("DIVERGENCE at " + d.staleNode + " — decayed " + d.decayed + " nodes ×" + d.factor, "bad");
+      dbop("db.nodes.updateMany({_id:{$in: branch}}, {$mul:{confidence:" + d.factor + "}, $set:{expireAt}}) <i>· TTL will reap</i>");
       toast("Menu changed. Confidence decayed on that branch — re-exploring just that limb.");
       break;
     case "reworded_update": log("same menu, reworded (score " + d.score + ") — memory refreshed", "hl"); break;
     case "cycle_snap": log("recognized a known menu: " + d.now, "hl"); break;
     case "human": if (isCurrent) stopWatch(); log("HUMAN reached", "good"); break;
-    case "path_saved": log("muscle memory distilled (" + d.steps + " steps, " + d.llmCalls + " LLM calls)", "good"); break;
+    case "path_saved":
+      log("muscle memory distilled (" + d.steps + " steps, " + d.llmCalls + " LLM calls)", "good");
+      dbop('db.paths.updateOne({tree, goal}, {$set:{actions, confidence}}, {upsert:true})');
+      break;
     case "verified_bump": log("replay verified — confidence +" + d.bump + " on " + d.nodes + " nodes", "good"); break;
     case "panic_forced_divergence": toast("PANIC KEY USED — divergence forced (disclosed)"); break;
     case "call_done": log("call done: " + d.outcome, d.outcome === "human" ? "good" : "bad"); break;
