@@ -10,7 +10,7 @@ import { readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-const { openScribeSession } = await import("../src/stt/scribe.js");
+const { openScribeSession, Stabilizer } = await import("../src/stt/scribe.js");
 
 const PHRASE =
   "Thanks for calling Bayline Pharmacy. Press 1 for refills. Press 3 to speak with a pharmacist.";
@@ -23,10 +23,12 @@ const pcm = readFileSync(wav).subarray(44); // skip WAV header
 
 const session = openScribeSession();
 let received = "";
-session.on("text", (t: string) => {
-  received = t.length > received.length ? t : received + " " + t;
+const stab = new Stabilizer(1500); // the production merge logic, verbatim
+stab.on("stable", (t: string) => {
+  received = `${received} ${t}`.trim();
   process.stdout.write(`\r[scribe] ${received.slice(0, 110)}`);
 });
+session.on("text", (t: string) => stab.feed(t));
 session.on("error", (e: Error) => console.error("\n[scribe] WS error:", e.message));
 
 // stream in 100ms chunks (3200 bytes @ 16kHz 16-bit mono)

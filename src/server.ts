@@ -8,7 +8,7 @@ import http from "node:http";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { WebSocketServer, WebSocket } from "ws";
-import { config } from "./config.js";
+import { config, requireForTelephony } from "./config.js";
 import { connect, calls, nodes, paths, gymTrees } from "./db/client.js";
 import { startChangeStreams } from "./db/streams.js";
 import { gymRouter } from "./gym/gym.js";
@@ -40,9 +40,27 @@ export async function startServer(port = config.port): Promise<http.Server> {
       if (mode === "auto") {
         mode = (await paths().findOne({ tree, goal })) ? "replay" : "explore";
       }
+      if (!sim) {
+        requireForTelephony(); // missing TWILIO_*/PUBLIC_BASE_URL -> clear 400 listing the vars
+        // Prove the tunnel terminates at THIS process — a stale ngrok URL
+        // otherwise means 25 silent seconds of no media fork (review finding)
+        await fetch(`${config.publicBaseUrl}/api/state`, { signal: AbortSignal.timeout(4000) }).catch(
+          () => {
+            throw new Error(
+              `PUBLIC_BASE_URL unreachable: "${config.publicBaseUrl}" — tunnel stale/down? Restart the tunnel, update .env + the Twilio gym webhook, restart the server.`,
+            );
+          },
+        );
+      }
       const driver: CallDriver = sim ? new SimDriver() : new TwilioDriver(tree);
       const machine = new CallMachine(driver, tree, goal, agent);
-      const run = mode === "replay" ? machine.runReplay() : machine.runExplore();
+      // any throw mid-call must not leak a live phone call / Scribe WS
+      const run = (mode === "replay" ? machine.runReplay() : machine.runExplore()).catch(
+        async (err) => {
+          await driver.hangup().catch(() => {});
+          throw err;
+        },
+      );
       if (req.body?.sync) {
         res.json({ ok: true, result: await run });
       } else {
@@ -99,9 +117,22 @@ export async function startServer(port = config.port): Promise<http.Server> {
         ws.on("close", () => uiClients.delete(ws));
       });
     } else if (url.pathname === "/ws/media") {
+      // Twilio does not support query strings on <Stream url>: accept the
+      // upgrade unconditionally and attach on the "start" event, which carries
+      // the session id via <Parameter> customParameters (connected -> start ->
+      // media in order, so no audio is lost).
       mediaWss.handleUpgrade(req, socket, head, (ws) => {
-        const ok = attachMediaConnection(url.searchParams.get("session") ?? "", ws);
-        if (!ok) ws.close();
+        const onFirst = (raw: Buffer) => {
+          try {
+            const msg = JSON.parse(raw.toString());
+            if (msg.event !== "start") return; // skip the initial "connected" frame
+            ws.off("message", onFirst);
+            if (!attachMediaConnection(msg.start?.customParameters?.session ?? "", ws)) ws.close();
+          } catch {
+            /* ignore non-JSON */
+          }
+        };
+        ws.on("message", onFirst);
       });
     } else {
       socket.destroy();

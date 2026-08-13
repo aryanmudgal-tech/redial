@@ -17,10 +17,22 @@ const rest = () => (client ??= twilio(config.twilio.accountSid, config.twilio.au
 /** Live driver registry: media-stream WS connections attach by session id. */
 const sessions = new Map<string, TwilioDriver>();
 
-const streamTwiml = (sessionId: string, prefix = "") =>
-  `<?xml version="1.0" encoding="UTF-8"?><Response>${prefix}` +
-  `<Start><Stream url="${config.publicBaseUrl.replace(/^http/, "ws")}/ws/media?session=${sessionId}" track="inbound_track"/></Start>` +
-  `<Pause length="600"/></Response>`;
+/**
+ * TwiML for the agent leg. Review-verified against Twilio docs:
+ * - <Stream url> does NOT support query strings — the session id rides a
+ *   nested <Parameter> noun and arrives in the WS "start" event's
+ *   customParameters, where the server attaches it to the driver.
+ * - The fork <Start>s BEFORE any <Play digits>/<Say> prefix (Start is async)
+ *   so the head of the next menu prompt is heard.
+ * - Call updates <Stop> the prior fork by name first, so a surviving fork
+ *   can never double-feed the single Scribe session.
+ */
+const streamTwiml = (sessionId: string, prefix = "", restart = false) =>
+  `<?xml version="1.0" encoding="UTF-8"?><Response>` +
+  (restart ? `<Stop><Stream name="fork"/></Stop>` : "") +
+  `<Start><Stream name="fork" url="${config.publicBaseUrl.replace(/^http/, "ws")}/ws/media" track="inbound_track">` +
+  `<Parameter name="session" value="${sessionId}"/></Stream></Start>` +
+  `${prefix}<Pause length="600"/></Response>`;
 
 export class TwilioDriver extends EventEmitter implements CallDriver {
   readonly sim = false;
@@ -52,7 +64,7 @@ export class TwilioDriver extends EventEmitter implements CallDriver {
       action.type === "dtmf"
         ? `<Play digits="${action.value}"/>`
         : `<Say>${action.value}</Say>`;
-    await rest().calls(this.callSid).update({ twiml: streamTwiml(this.sessionId, prefix) });
+    await rest().calls(this.callSid).update({ twiml: streamTwiml(this.sessionId, prefix, true) });
   }
 
   async hangup(): Promise<void> {

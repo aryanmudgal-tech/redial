@@ -104,6 +104,7 @@ async function main() {
   const again = await run("replay", "B"); // second-agent beat: different session label
   check(again.outcome === "human", "healed replay reaches a human", again);
   check(again.llmCalls === 0, `healed replay back to ZERO LLM calls (llmCalls=${again.llmCalls})`);
+  check(again.mode === "replay", `healed replay stayed in replay mode, no spurious repair (mode=${again.mode})`);
 
   await new Promise((r) => setTimeout(r, 400)); // let change streams flush
   check(changes.some((c) => c.startsWith("nodes:")), "change stream fired for nodes");

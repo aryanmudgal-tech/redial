@@ -35,7 +35,11 @@ const BURST_GAP_MS = Number(process.env.BURST_GAP_MS ?? 700);
 /** Panic keybind 'r' (disclosed if used): force next tripwire to diverge. */
 export const panic = { forceDiverge: false };
 
-const HUMAN_RE = /(how can i help|how may i help|this is [a-z]+|speaking\b|kaise madad)/i;
+// "this is X" alone overmatches automated greetings ("This is an automated
+// refill line") — require the help-offer or name+speaking shape, and veto
+// anything that still sounds like a machine (review finding).
+const HUMAN_RE = /(how can i help|how may i help|this is [a-z]+ speaking|kaise madad)/i;
+const AUTOMATED_VETO_RE = /\b(automated|recorded|press \d|main menu|para espa)/i;
 const VOICEMAIL_RE = /(leave a message|after the tone|not available|voicemail)/i;
 
 export interface RunResult {
@@ -110,7 +114,7 @@ export class CallMachine {
     return d;
   }
 
-  private nextTranscript(): Promise<TranscriptEvent | null> {
+  private nextTranscript(timeoutMs = TRANSCRIPT_TIMEOUT_MS): Promise<TranscriptEvent | null> {
     if (this.queue.length) return Promise.resolve(this.queue.shift()!);
     return new Promise((resolve) => {
       this.waiter = resolve;
@@ -119,15 +123,33 @@ export class CallMachine {
           this.waiter = null;
           resolve(null);
         }
-      }, TRANSCRIPT_TIMEOUT_MS);
+      }, timeoutMs);
     });
   }
 
   private terminalOf(ev: TranscriptEvent): "human" | "voicemail" | "dead-end" | null {
     if (ev.terminal) return ev.terminal; // sim knows the truth
+    if (AUTOMATED_VETO_RE.test(ev.text)) return null;
     if (HUMAN_RE.test(ev.text)) return "human";
     if (VOICEMAIL_RE.test(ev.text)) return "voicemail";
     return null;
+  }
+
+  /**
+   * A "diverged" verdict on a real call may just be a premature partial (the
+   * Stabilizer fires on any ~1.2s intra-prompt pause). Before repairing, wait
+   * briefly for the prompt's tail, merge, and re-score — bounded at 2 extra
+   * fragments; zero latency when the first fragment already verifies.
+   */
+  private async settleDiverged(expectId: string, ev: TranscriptEvent) {
+    let tw = await this.checkHop(expectId, ev);
+    for (let i = 0; i < 2 && tw.verdict === "diverged"; i++) {
+      const more = await this.nextTranscript(4000);
+      if (!more) break;
+      ev = { ...ev, text: `${ev.text} ${more.text}`.trim(), terminal: ev.terminal ?? more.terminal };
+      tw = await this.checkHop(expectId, ev);
+    }
+    return { tw, ev };
   }
 
   private async markGreeting(): Promise<void> {
@@ -173,7 +195,7 @@ export class CallMachine {
     // last press we made: parent node + the child id we provisionally wrote
     let lastHop: { parentId: string; childId: string } | null = null;
     for (let depth = 0; depth < 14; depth++) {
-      const ev = await this.nextTranscript();
+      let ev = await this.nextTranscript();
       if (!ev) return this.finish("timeout", null);
       await this.markGreeting();
 
@@ -213,7 +235,17 @@ export class CallMachine {
         return this.finish(term, null);
       }
 
-      const d = await this.llmDecide(ev.text);
+      let d = await this.llmDecide(ev.text);
+      if (!d.options.length) {
+        // possibly a premature partial (real STT stabilizes on intra-prompt
+        // pauses) — wait briefly for the tail, merge, decide once more
+        const more = await this.nextTranscript(4000);
+        if (more) {
+          ev = { ...ev, text: `${ev.text} ${more.text}`.trim(), terminal: ev.terminal ?? more.terminal };
+          await this.event("transcript_merged", { text: ev.text });
+          d = await this.llmDecide(ev.text);
+        }
+      }
       if (d.chosenIndex < 0 || !d.options.length) {
         await this.writeNode(key, ev.text, d.options, "dead-end");
         return this.finish("dead-end", null);
@@ -314,6 +346,11 @@ export class CallMachine {
 
   private async distillPath(taken: PathAction[], humanAt: Date): Promise<void> {
     const actions = (await this.graphPath()) ?? taken;
+    if (!actions.length) {
+      // human at the greeting itself — nothing to replay, never store it
+      await this.event("path_skipped", { reason: "empty — human at root" });
+      return;
+    }
     const seconds = this.greetingAt ? (humanAt.getTime() - this.greetingAt.getTime()) / 1000 : 0;
     const now = new Date();
     const update: Partial<PathDoc> = {
@@ -379,6 +416,8 @@ export class CallMachine {
     // THE one read (design: "one Atlas read at greeting")
     const path = await paths().findOne({ tree: this.tree, goal: this.goal });
     if (!path) throw new Error(`no learned path for ${this.tree} goal="${this.goal}" — explore first`);
+    if (!path.actions.length) return this.runExplore(); // unreplayable memory: relearn
+
     await this.openLedger("replay");
     await this.event("path_read", { steps: path.actions.length, reads: 1, confidence: path.confidence });
     await this.driver.dial();
@@ -392,58 +431,96 @@ export class CallMachine {
     const greeting = await this.nextTranscript();
     if (!greeting) return this.finish("timeout", null);
     await this.markGreeting();
-    const rootTw = await this.checkHop(rootId, greeting);
+    const { tw: rootTw, ev: fullGreeting } = await this.settleDiverged(rootId, greeting);
     if (rootTw.verdict === "diverged") {
-      return this.repairFrom(rootId, greeting, []);
+      return this.repairFrom(rootId, fullGreeting, [], 0);
     }
-    const verifiedNodeIds: string[] = [rootId];
+    const verifiedNodeIds: string[] = rootTw.verdict === "verified" ? [rootId] : [];
 
     let fired = 0; // actions sent
-    let checked = 0; // hops verified (transcript k pairs with action k)
+    let checked = 0; // hops accounted for (verified or skipped-unheard)
 
-    // Verify one arrived transcript against hop `checked`. Returns a RunResult
-    // when the call is over (human reached / repair path taken), else null.
+    // Cache remembered prompts for alignment (real STT delivers FEWER
+    // transcripts than hops — the Stabilizer can't settle inside the burst).
+    const expectDocs = await nodes()
+      .find({ _id: { $in: path.actions.map((a) => a.expectNode) as unknown as string[] } })
+      .toArray();
+    const promptOf = new Map(expectDocs.map((d) => [d._id, d.promptText]));
+
+    // Verify one arrived transcript. Alignment, not ordinal pairing: a real
+    // burst outruns the prompts, so an arrival is matched to the best-scoring
+    // remaining hop; unheard intermediates are skipped — neither bumped nor
+    // decayed (honest: no evidence either way). Returns RunResult when over.
     const verifyNext = async (ev: TranscriptEvent): Promise<RunResult | null> => {
-      const expectId = path.actions[checked].expectNode;
-      const tw = await this.checkHop(expectId, ev);
-      if (tw.verdict === "diverged") {
-        return this.repairFrom(expectId, ev, path.actions.slice(0, checked + 1));
-      }
-      verifiedNodeIds.push(expectId);
-      checked++;
-      if (this.terminalOf(ev) === "human" && checked === path.actions.length) {
+      // terminal fast-path: after the full burst, the human greeting pairs
+      // with the FINAL hop no matter how many menus went unheard
+      if (this.terminalOf(ev) === "human" && fired === path.actions.length) {
+        const lastId = path.actions[path.actions.length - 1].expectNode;
+        const tw = await this.checkHop(lastId, ev);
+        if (tw.verdict === "diverged") {
+          return this.repairFrom(lastId, ev, path.actions.slice(), fired - checked - 1);
+        }
+        if (tw.verdict === "verified") verifiedNodeIds.push(lastId);
+        checked = path.actions.length;
         const humanAt = new Date();
         await this.event("human", { text: ev.text });
         await this.bumpVerified(verifiedNodeIds, path);
         return this.finish("human", humanAt);
       }
+      // fragment guard: tiny non-terminal snippets carry no verdict
+      if (ev.text.split(/\s+/).length < 4 && !ev.terminal) return null;
+      // align to the best-matching remaining hop
+      let bestIdx = checked;
+      let bestScore = -1;
+      for (let j = checked; j < Math.min(fired, path.actions.length); j++) {
+        const s = textScore(promptOf.get(path.actions[j].expectNode) ?? "", ev.text);
+        if (s > bestScore) {
+          bestScore = s;
+          bestIdx = j;
+        }
+      }
+      const expectId = path.actions[bestIdx].expectNode;
+      const { tw, ev: fullEv } = await this.settleDiverged(expectId, ev);
+      if (tw.verdict === "diverged") {
+        // diverged vs every remaining hop -> the earliest pending hop is stale
+        const staleIdx = checked;
+        return this.repairFrom(
+          path.actions[staleIdx].expectNode,
+          fullEv,
+          path.actions.slice(0, staleIdx + 1),
+          fired - staleIdx - 1,
+        );
+      }
+      if (tw.verdict === "verified") verifiedNodeIds.push(expectId);
+      checked = bestIdx + 1;
       return null;
     };
 
     while (fired < path.actions.length) {
-      const action = path.actions[fired];
       await new Promise((r) => setTimeout(r, BURST_GAP_MS));
-      await this.event(action.type, { value: action.value, burst: true });
-      await this.driver.sendAction(action as MenuAction);
-      fired++;
-      // Drain any transcripts that already arrived (non-blocking): verify them.
+      // verify-before-fire: drain arrivals BEFORE the next press so a caught
+      // divergence stops the burst without stray extra presses (review finding)
       while (this.queue.length && checked < fired) {
         const done = await verifyNext(this.queue.shift()!);
         if (done) return done;
       }
+      const action = path.actions[fired];
+      await this.event(action.type, { value: action.value, burst: true });
+      await this.driver.sendAction(action as MenuAction);
+      fired++;
     }
-    // Burst done. Await the remaining transcripts up to the terminal.
-    while (checked < path.actions.length) {
+    // Burst done. Await transcripts until the terminal settles.
+    for (let waits = 0; waits < path.actions.length + 3; waits++) {
       const ev = await this.nextTranscript();
       if (!ev) return this.finish("timeout", null);
       const done = await verifyNext(ev);
       if (done) return done;
+      if (checked >= path.actions.length) break;
     }
-    // All hops verified but no human greeting where one was expected —
-    // the terminal moved; treat as divergence at the tail and explore onward.
+    // Everything accounted for but no human greeting — the terminal moved.
     const lastEv = await this.nextTranscript();
     if (lastEv) {
-      return this.repairFrom(path.actions[path.actions.length - 1].expectNode, lastEv, path.actions.slice());
+      return this.repairFrom(path.actions[path.actions.length - 1].expectNode, lastEv, path.actions.slice(), 0);
     }
     return this.finish("done", null);
   }
@@ -453,6 +530,7 @@ export class CallMachine {
     staleId: string,
     currentMenu: TranscriptEvent,
     keptPrefix: PathAction[],
+    pendingFired = 0,
   ): Promise<RunResult> {
     await calls().updateOne({ _id: this.callId }, { $set: { mode: "repair" } });
     const esc = staleId.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
@@ -472,6 +550,11 @@ export class CallMachine {
       factor: CONFIDENCE.decayFactor,
       keptPrefixSteps: keptPrefix.length,
     });
+    // Quiesce: presses fired past the divergence have transcripts queued or in
+    // flight — swallow them so exploreFrom never consumes a stale menu (review
+    // finding: reproduced off-by-one under Atlas-like latency without this).
+    for (let i = 0; i < pendingFired; i++) await this.nextTranscript(1500);
+    this.queue.length = 0;
     // We are AT the changed menu; its address (press-path) is staleId's key.
     const staleKey = staleId.split(":")[1];
     this.queue.unshift(currentMenu); // hand the already-heard menu to the explore loop

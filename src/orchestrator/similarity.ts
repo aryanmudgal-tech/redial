@@ -96,9 +96,16 @@ export async function tripwire(
   }
   const v = await vectorScore(expectNodeId, tree, transcript);
   if (v !== null) {
-    // vector refines ambiguous cases; never downgrades a verified text match
-    const score = Math.max(tScore, v.score);
-    return { score, method: "vector", verdict: classify(score), scoreDetails: v.scoreDetails };
+    // The vector refines ambiguity but must CORROBORATE, never overrule, the
+    // text layer: Atlas cosine scores are floored ~0.5+ for any same-domain
+    // prompt, so a decisive structural mismatch (low Dice) stays diverged —
+    // otherwise a generic similarity could suppress real divergence and let
+    // "reworded" overwrite memory with the wrong menu (review finding).
+    if (tScore >= 0.5) {
+      const score = Math.max(tScore, v.score);
+      return { score, method: "vector", verdict: classify(score), scoreDetails: v.scoreDetails };
+    }
+    return { score: tScore, method: "text", verdict: classify(tScore), scoreDetails: v.scoreDetails };
   }
   return { score: tScore, method: "text", verdict: classify(tScore) };
 }

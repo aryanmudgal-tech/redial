@@ -258,9 +258,18 @@ function renderNode(id, viaAction, seen) {
   if (doc?.outcome === "human") n.classList.add("human");
   const label = doc?.outcome === "human" ? "HUMAN" :
     keyOf(id) === "root" ? "greeting" : (viaAction?.label || keyOf(id));
+  // durable tripwire chip: derived from the node DOC so full-tree re-renders
+  // (every change event) can never wipe it mid-beat; shown for 90s
+  let chip = "";
+  const lc = doc?.lastCheck;
+  if (lc && Date.now() - new Date(lc.at).getTime() < 90000) {
+    chip = '<span class="scoreChip ' + lc.verdict + '">' + Number(lc.score).toFixed(2) + "</span>";
+    if (lc.verdict === "diverged") n.classList.add("diverged");
+  }
   n.innerHTML =
     (viaAction ? '<span class="digit' + (viaAction.action.type === "utterance" ? " utter" : "") + '">' +
       (viaAction.action.type === "utterance" ? "say " + viaAction.action.value : viaAction.action.value) + "</span>" : "") +
+    chip +
     '<div class="lbl">' + label + '</div>' +
     '<div class="conf">conf ' + conf.toFixed(2) + "</div>";
   n.onclick = (e) => showCard(e, id);
@@ -334,8 +343,14 @@ function toast(msg) {
 // ---- data feeds: change streams + live call events over one WS ----
 function onChange(m) {
   if (m.coll === "nodes" && m.doc) {
+    if (m.doc.tree !== state.tree) return; // foreign-tree events never touch the stage tree
     state.nodes.set(m.doc._id, m.doc); renderTree();
   } else if (m.coll === "calls" && m.doc) {
+    // bind stats to the CURRENT call only: the newest by startedAt, or updates
+    // to the one already shown (agent-B beat runs two calls back-to-back)
+    const isCurrent = state.call && m.doc._id === state.call._id;
+    const isNewer = !state.call || new Date(m.doc.startedAt) >= new Date(state.call.startedAt);
+    if (!isCurrent && !isNewer) return;
     state.call = m.doc;
     setCounter(m.doc.llmCalls, m.doc.mode);
     $("modeBadge").textContent = m.doc.mode; $("modeBadge").className = "badge " + m.doc.mode;
@@ -344,14 +359,18 @@ function onChange(m) {
   } else if (m.coll === "gym_trees" && m.doc?.active) {
     $("poolBadge").textContent = "IVR Gym · pool " + m.doc.pool;
   } else if (m.coll === "paths" && m.doc) {
+    if (m.doc.tree !== state.tree) return;
     log("path saved: " + m.doc.actions.length + " steps · conf " + m.doc.confidence.toFixed(2), "good");
   }
 }
 function onCallEvent(m) {
   const d = m.data || {};
+  // stopwatch integrity: only the most recently dialed call drives it
+  if (m.event === "dial") state.currentCallId = m.callId;
+  const isCurrent = !state.currentCallId || m.callId === state.currentCallId;
   switch (m.event) {
     case "dial": log("dial → " + (state.tree ?? "") + " [" + d.mode + "]", "hl"); break;
-    case "greeting": startWatch(); log("greeting — watch starts", "hl"); break;
+    case "greeting": if (isCurrent) startWatch(); log("greeting — watch starts", "hl"); break;
     case "transcript": $("ribbon").innerHTML = "<b>heard:</b> " + (d.text ?? ""); break;
     case "llm_decision": log("LLM decision (" + d.provider + "): " + (d.options ?? []).length + " options"); break;
     case "dtmf": flashKey(d.value); log("press " + d.value + (d.burst ? " (burst)" : "")); break;
@@ -369,7 +388,7 @@ function onCallEvent(m) {
       break;
     case "reworded_update": log("same menu, reworded (score " + d.score + ") — memory refreshed", "hl"); break;
     case "cycle_snap": log("recognized a known menu: " + d.now, "hl"); break;
-    case "human": stopWatch(); log("HUMAN reached", "good"); break;
+    case "human": if (isCurrent) stopWatch(); log("HUMAN reached", "good"); break;
     case "path_saved": log("muscle memory distilled (" + d.steps + " steps, " + d.llmCalls + " LLM calls)", "good"); break;
     case "verified_bump": log("replay verified — confidence +" + d.bump + " on " + d.nodes + " nodes", "good"); break;
     case "panic_forced_divergence": toast("PANIC KEY USED — divergence forced (disclosed)"); break;
@@ -377,14 +396,29 @@ function onCallEvent(m) {
   }
 }
 
+async function resync() {
+  // change events missed during a reconnect would leave the stage stale —
+  // refetch authoritative state on every (re)open
+  try {
+    const st = await fetch("/api/state").then((r) => r.json());
+    $("poolBadge").textContent = "IVR Gym · pool " + (st.gymPool ?? "—");
+    const docs = await fetch("/api/tree/" + encodeURIComponent(state.tree)).then((r) => r.json());
+    state.nodes.clear();
+    for (const d of docs) state.nodes.set(d._id, d);
+    renderTree();
+    if (st.lastCall) onChange({ coll: "calls", doc: st.lastCall });
+  } catch { /* server still coming up; next reconnect resyncs */ }
+}
+let firstOpen = true;
 function connectWs() {
   const ws = new WebSocket((location.protocol === "https:" ? "wss://" : "ws://") + location.host + "/ws/ui");
+  ws.onopen = () => { if (!firstOpen) resync(); firstOpen = false; };
   ws.onmessage = (ev) => {
     const m = JSON.parse(ev.data);
     if (m.kind === "change") onChange(m);
     else if (m.kind === "call_event") onCallEvent(m);
     else if (m.kind === "shuffle") { toast("SHUFFLE → pool " + m.pool + " (topology rewritten in MongoDB)"); log("SHUFFLE → pool " + m.pool, "bad"); }
-    else if (m.kind === "call_failed") { log("call failed: " + m.error, "bad"); }
+    else if (m.kind === "call_failed") { log("call failed: " + m.error, "bad"); toast("CALL FAILED: " + m.error); }
   };
   ws.onclose = () => setTimeout(connectWs, 1200);
 }

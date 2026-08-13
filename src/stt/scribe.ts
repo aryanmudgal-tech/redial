@@ -70,11 +70,14 @@ export function openScribeSession(): ScribeSession {
   let open = false;
   const backlog: Buffer[] = [];
 
+  // documented realtime STT message shape (review-verified against the
+  // 2026 ElevenLabs API reference)
+  const sendChunk = (b: Buffer) =>
+    ws.send(JSON.stringify({ message_type: "input_audio_chunk", audio_base_64: b.toString("base64") }));
+
   ws.on("open", () => {
     open = true;
-    for (const b of backlog.splice(0)) {
-      ws.send(JSON.stringify({ audio_chunk: b.toString("base64") }));
-    }
+    for (const b of backlog.splice(0)) sendChunk(b);
   });
   ws.on("message", (raw) => {
     try {
@@ -91,7 +94,7 @@ export function openScribeSession(): ScribeSession {
 
   em.sendPcm16k = (pcm: Buffer) => {
     if (open && ws.readyState === WebSocket.OPEN) {
-      ws.send(JSON.stringify({ audio_chunk: pcm.toString("base64") }));
+      sendChunk(pcm);
     } else {
       backlog.push(pcm);
       if (backlog.length > 400) backlog.shift(); // ~8s cap
@@ -113,23 +116,37 @@ export function openScribeSession(): ScribeSession {
  * Feed fragments; emits "stable" with the accumulated menu prompt text.
  */
 export class Stabilizer extends EventEmitter {
-  private buf = "";
+  // Track the current utterance separately from committed text: realtime STT
+  // resends the RUNNING partial of the current utterance, so "longest wins"
+  // alone duplicates every sentence of a multi-sentence menu prompt (review
+  // finding — verified to reproduce duplicated garbage scoring ~0.5 vs truth).
+  private done = "";
+  private cur = "";
   private timer: NodeJS.Timeout | null = null;
   constructor(private quietMs = 1200) {
     super();
   }
   feed(fragment: string): void {
-    // Scribe partials may resend the running sentence; keep the longest view.
-    this.buf = fragment.length >= this.buf.length ? fragment : `${this.buf} ${fragment}`.trim();
+    const f = fragment.trim();
+    if (!f) return;
+    if (f.startsWith(this.cur)) {
+      this.cur = f; // running partial grew (also covers whole-stream cumulative)
+    } else if (!this.cur.startsWith(f)) {
+      // a new utterance began: commit the finished one
+      this.done = `${this.done} ${this.cur}`.trim();
+      this.cur = f;
+    } // else: shorter resend of the current utterance — keep the longer view
     if (this.timer) clearTimeout(this.timer);
     this.timer = setTimeout(() => {
-      const text = this.buf.trim();
-      this.buf = "";
+      const text = `${this.done} ${this.cur}`.trim();
+      this.done = "";
+      this.cur = "";
       if (text) this.emit("stable", text);
     }, this.quietMs);
   }
   reset(): void {
     if (this.timer) clearTimeout(this.timer);
-    this.buf = "";
+    this.done = "";
+    this.cur = "";
   }
 }
